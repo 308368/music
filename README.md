@@ -1,10 +1,25 @@
-# 汽水音乐 Web MVP
+# 汽水音乐播放器
+
+## 当前 Android 项目
+
+Android 的开发、构建和验收入口是 [`douyin-music/android/`](douyin-music/android/README.md)。应用打包的界面来自 [`douyin-music/web/`](douyin-music/web/)。
+
+从仓库根目录运行以下命令，生成并检查调试 APK。真机安装和冒烟检查见 [Android 说明](douyin-music/android/README.md)。
+
+```powershell
+cd douyin-music/android
+.\gradlew.bat :app:verifyDebugApkAssets
+```
+
+根目录的 [`android/`](android/README.md)、`web/` 和 `server/` 是历史版本，保留用于回溯。以下是根目录 Web MVP 的使用说明。
+
+## 历史 Web MVP
 
 一个参考汽水音乐交互语义制作的移动端 Web 音乐播放器。前端使用原生 HTML/CSS/JavaScript，Express 通过 `ytmusicapi` 搜索 YouTube Music 单曲，再由 `yt-dlp` 解析和代理音频流供浏览器播放。
 
 > 本项目用于学习和原型验证，不连接汽水音乐后端，也不绕过会员、付费鉴权或平台风控。使用前请确认音频来源和使用方式符合所在地法律及相关平台条款。
 
-## 功能
+### 功能
 
 - 每次启动按服务器当前年份和月份动态获取 20 首抖音热门歌曲、关键词单曲搜索（最多 50 条）
 - 播放、暂停、切歌、进度跳转，以及顺序、单曲循环、随机播放模式
@@ -15,7 +30,7 @@
 
 收藏、历史和队列只保存在浏览器 `localStorage`；项目没有账号、数据库或云同步。
 
-## 环境与启动
+### 环境与启动
 
 需要 Node.js 22.21+、Python 3.9+、`yt-dlp`、`ytmusicapi` 和可访问 YouTube 的网络。Node 版本要求来自内置环境变量代理支持；项目会让搜索和音频流共用同一代理。
 
@@ -42,7 +57,7 @@ npm start
 
 端口需要替换为本机代理软件实际监听的 HTTP 代理端口。设置后，启动器会同时配置 yt-dlp 与 Node `fetch`，避免搜索成功但播放直连 `googlevideo.com` 超时。
 
-## 检查与测试
+### 检查与测试
 
 在 `server` 目录执行：
 
@@ -59,7 +74,7 @@ npm run test:e2e
 
 E2E 验证推荐、搜索、音频解析和 Range 代理，结果写入 `artifacts/e2e/`，失败时返回非零退出码。可通过 `BASE_URL` 和 `E2E_QUERY` 环境变量调整地址和关键词。
 
-## 结构
+### 结构
 
 ```text
 server/             Express 服务、搜索和音频代理
@@ -71,7 +86,7 @@ _reverse/           逆向产物，不参与运行
 _shots/             历史界面截图
 ```
 
-## API
+### API
 
 | 路径 | 说明 |
 | --- | --- |
@@ -82,7 +97,7 @@ _shots/             历史界面截图
 | `GET /api/proxy?id=...` | 音频代理，支持 Range |
 | `GET /api/lyrics?title=...&artist=...` | 从 LRCLIB 获取同步或纯文本歌词 |
 
-## 已知边界
+### 已知边界
 
 - 搜索使用 YouTube Music 的 `songs` 分类，播放地址由 `yt-dlp` 解析；两者都依赖外部网络，可能受上游变更影响。
 - 公开部署前仍需完善鉴权、限流、日志、缓存和来源合规策略。
