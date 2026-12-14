@@ -7,6 +7,16 @@ from itertools import zip_longest
 from gd_provider import recording_name
 
 
+_VERSION_MARKER = re.compile(
+    r"(?<![a-z])(live|remix|acoustic|instrumental|demo|dj)(?![a-z])|现场|伴奏|翻唱|不插电|重制",
+    re.I,
+)
+
+
+def recording_editions(title, album):
+    return {match.group().casefold() for match in _VERSION_MARKER.finditer(f"{title} {album}")}
+
+
 def duration_seconds(value):
     match = re.fullmatch(r"(\d{1,4}):([0-5]\d)", value)
     return int(match[1]) * 60 + int(match[2]) if match else 0

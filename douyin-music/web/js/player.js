@@ -191,6 +191,16 @@ const Player = (() => {
     return restoreSent;
   };
   const sendQueueCommand = (command, payload = {}) => restoreNativeQueue() && requestNativeQueue(command, payload);
+  const startHeart = () => {
+    if (!nativeQueue) return false;
+    const legacy = history().filter((song) => typeof song?.id === "string" && (song.title || song._title) && song.channel)
+      .slice(0, 12).map((song) => ({
+        id: song.id.slice(0, 96),
+        title: String(song.title || song._title).slice(0, 120),
+        channel: String(song.channel).slice(0, 120),
+      }));
+    return sendQueueCommand("startHeart", { legacy });
+  };
   const syncNativeQueue = (state) => {
     if (!nativeQueue || !Array.isArray(state?.queue)) return;
     if (state.initialized === false) {
@@ -470,7 +480,9 @@ const Player = (() => {
   }
   return {
     audio, on, current, playIndex, playQueue, playSong, seedQueue, appendNext, clearQueue, removeQueueItem, moveQueueItem,
-    next, prev, toggle, seek, cycleMode, syncNativeQueue, syncNativeFavorites,
+    next, prev, toggle, seek, cycleMode, syncNativeQueue, syncNativeFavorites, startHeart,
+    stopHeart: () => nativeQueue && sendQueueCommand("stopHeart"),
+    retryHeart: () => nativeQueue && sendQueueCommand("retryHeart"),
     get nativeQueueReady() { return nativeQueueReady; },
     get queue() { return queue.slice(); }, get index() { return index; },
     get paused() { return !current() || audio.paused; },

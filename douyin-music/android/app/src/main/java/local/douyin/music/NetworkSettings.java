@@ -5,7 +5,9 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.text.InputType;
+import android.view.View;
 import android.widget.ArrayAdapter;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -13,9 +15,11 @@ import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URI;
+import java.security.GeneralSecurityException;
 
 final class NetworkSettings {
     private static final String[] GD_SOURCES = {"netease", "joox", "bilibili"};
@@ -51,7 +55,7 @@ final class NetworkSettings {
         return new Proxy(Proxy.Type.HTTP, new InetSocketAddress(uri.getHost(), uri.getPort()));
     }
 
-    static void show(Activity owner, Runnable networkChanged) {
+    static void show(Activity owner, Runnable networkChanged, Runnable qqKeyChanged) {
         SharedPreferences preferences = prefs(owner);
         ScrollView scroll = new ScrollView(owner);
         LinearLayout fields = new LinearLayout(owner);
@@ -93,6 +97,17 @@ final class NetworkSettings {
         gdSource.setSelection(gdSelection(owner));
         fields.addView(gdLabel);
         fields.addView(gdSource);
+        EditText qqKey = field(owner, fields, "QQ 音乐 API Key",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        boolean qqKeySaved = QqMusicCredential.hasSavedKey(owner);
+        qqKey.setHint(qqKeySaved ? "已保存，输入新 Key 可更换" : "输入以 qmk- 开头的 API Key");
+        qqKey.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        qqKey.setSaveEnabled(false);
+        CheckBox clearQqKey = new CheckBox(owner);
+        clearQqKey.setText("清除已保存的 QQ 音乐 API Key");
+        clearQqKey.setVisibility(qqKeySaved ? View.VISIBLE : View.GONE);
+        clearQqKey.setOnCheckedChangeListener((button, checked) -> qqKey.setEnabled(!checked));
+        fields.addView(clearQqKey);
         AlertDialog dialog = new AlertDialog.Builder(owner).setTitle("网络设置")
                 .setView(scroll).setPositiveButton("保存", null).setNegativeButton("取消", null).create();
         dialog.show();
@@ -100,10 +115,16 @@ final class NetworkSettings {
             String name = host.getText().toString().trim();
             String digits = port.getText().toString().trim();
             String clientId = jamendo.getText().toString().trim();
+            String musicKey = clearQqKey.isChecked() ? "" : qqKey.getText().toString().trim();
             String upstream = GD_SOURCES[gdSource.getSelectedItemPosition()];
             if (!clientId.isEmpty() && !clientId.matches("[A-Za-z0-9_-]{1,128}")) {
                 jamendo.setError("请输入有效格式的 Jamendo Client ID");
                 jamendo.requestFocus();
+                return;
+            }
+            if (!musicKey.isEmpty() && !musicKey.matches("qmk-[!-~]{1,252}")) {
+                qqKey.setError("请输入有效格式的 QQ 音乐 API Key");
+                qqKey.requestFocus();
                 return;
             }
             String endpoint = "";
@@ -130,10 +151,21 @@ final class NetworkSettings {
             }
             boolean changed = !endpoint.equals(proxyUrl(owner)) || !clientId.equals(jamendoClientId(owner))
                     || !upstream.equals(gdUpstream(owner));
+            boolean qqChanged = clearQqKey.isChecked() || !musicKey.isEmpty();
+            if (qqChanged) {
+                try {
+                    QqMusicCredential.save(owner, musicKey);
+                } catch (GeneralSecurityException | IOException e) {
+                    qqKey.setError("无法保存 QQ 音乐 API Key，请重试");
+                    qqKey.requestFocus();
+                    return;
+                }
+            }
             preferences.edit().putString("active_proxy", endpoint).putString("host", name)
                     .putString("port", digits).putString("jamendo_client_id", clientId)
                     .putString("gd_upstream", upstream).apply();
             dialog.dismiss();
+            if (qqChanged) qqKeyChanged.run();
             if (changed) networkChanged.run();
         });
     }

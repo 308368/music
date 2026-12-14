@@ -253,6 +253,16 @@
 }
 
 .record-controls .icon { width: 24px; height: 24px; }
+.record-page.heart-mode .record-controls {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: min(100%, 260px);
+  margin-inline: auto;
+}
+.record-page.heart-mode :is(#npMode, #queueToggle),
+.record-page.heart-awaiting :is(#npTitle, #npArtist, #npAttribution, #npFav) { display: none; }
+.record-page.heart-awaiting :is(.np-timeline, .record-controls, #npLyricsToggle) { visibility: hidden; }
+.record-page.heart-awaiting #npCover { background-image: none !important; }
+.record-page.heart-awaiting .record-placeholder { visibility: visible; }
 .record-controls #queueToggle { width: 44px; height: 44px; min-height: 0; padding: 0; border: 0; }
 .record-controls .np-play, .record-controls .np-play:hover {
   width: 58px;

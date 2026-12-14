@@ -11,11 +11,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import phone_music as music
 from douyin_trends import BING_LINK, _detail as qishui_detail, _get, _playlist_ids
+from gd_provider import recording_name
+from song_search import recording_editions
 
 
 HOSTS = {"netease": "music.163.com", "qq": "y.qq.com", "qishui": "music.douyin.com"}
 ID = re.compile(r"[1-9][0-9]{0,19}")
-VERSION = re.compile(r"(?<![a-z])(live|remix|acoustic|instrumental|demo|dj)(?![a-z])|现场|伴奏|翻唱|不插电|重制", re.I)
 
 
 def _key(text):
@@ -103,6 +104,71 @@ def _row(title, singers, album="", subtitle=""):
             "_edition": " ".join(str(part or "") for part in (album, subtitle))}
 
 
+def _netease_playlist(session, pid, count):
+    data = _json(session, "https://music.163.com/api/v6/playlist/detail",
+                 {"id": pid, "n": count}).get("playlist") or {}
+    if str(data.get("id")) != pid:
+        raise ValueError("无法读取网易云音乐公开歌单")
+    return data
+
+
+def _netease_hot_entries(tracks, artist=""):
+    result = []
+    for song in tracks[:100]:
+        if not isinstance(song, dict):
+            continue
+        performers = song.get("ar") or song.get("artists")
+        if not isinstance(performers, list):
+            continue
+        if artist and not any(
+            isinstance(row, dict) and isinstance(row.get("name"), str) and recording_name(row["name"]) == artist
+            for row in performers
+        ):
+            continue
+        album = song.get("al") or song.get("album")
+        if not isinstance(album, dict):
+            album = {}
+        row = _row(song.get("name"), performers, album.get("name"))
+        editions = recording_editions(row["title"], row["_edition"])
+        if artist and editions:
+            continue
+        if row["title"] and row["channel"] and recording_editions(row["title"], "") == editions:
+            result.append((row["title"], row["channel"]))
+    return result
+
+
+def netease_hot_chart(session):
+    data = _netease_playlist(session, "3778678", 100)
+    title = data.get("name")
+    tracks = data.get("tracks")
+    if not isinstance(title, str) or "热歌榜" not in title or not isinstance(tracks, list):
+        raise ValueError("无法读取网易云音乐热歌榜")
+    result = _netease_hot_entries(tracks)
+    return "网易云音乐热歌榜", result
+
+
+def netease_artist_hot_chart(session, artist, limit):
+    lookup = _json(session, "https://music.163.com/api/search/get/web",
+                   {"s": artist, "type": 100, "limit": 6, "offset": 0}).get("result")
+    if not isinstance(lookup, dict) or not isinstance(lookup.get("artists"), list):
+        raise ValueError("无法读取网易云音乐歌手搜索结果")
+
+    def exact(row):
+        return (isinstance(row, dict) and isinstance(row.get("name"), str)
+                and recording_name(row["name"]) == artist and ID.fullmatch(str(row.get("id"))))
+
+    ids = {str(row["id"]) for row in lookup["artists"] if exact(row)}
+    if len(ids) != 1:
+        return []
+    artist_id, = ids
+    data = _json(session, f"https://music.163.com/api/artist/{artist_id}", {})
+    profile = data.get("artist")
+    tracks = data.get("hotSongs")
+    if not exact(profile) or str(profile["id"]) != artist_id or not isinstance(tracks, list):
+        raise ValueError("无法确认网易云音乐歌手热门作品")
+    return _netease_hot_entries(tracks, artist)[:limit]
+
+
 def _external(session, source, pid, full):
     if source == "qishui":
         data = qishui_detail(session, pid)
@@ -112,10 +178,7 @@ def _external(session, source, pid, full):
         info = _summary(source, pid, data["name"], data.get("owner"), data.get("songnum", len(songs)))
         rows = [_row(s.get("name"), s.get("singer"), s.get("album")) for s in songs if isinstance(s, dict)] if full else []
     elif source == "netease":
-        data = _json(session, "https://music.163.com/api/v6/playlist/detail",
-                     {"id": pid, "n": 100 if full else 1}).get("playlist") or {}
-        if str(data.get("id")) != pid:
-            raise ValueError("无法读取网易云音乐公开歌单")
+        data = _netease_playlist(session, pid, 100 if full else 1)
         info = _summary(source, pid, data["name"], (data.get("creator") or {}).get("nickname"),
                         data.get("trackCount"))
         tracks = {str(s["id"]): s for s in data.get("tracks") or []}
@@ -234,10 +297,6 @@ def _artist_key(credit):
     return sorted(_key(name) for name in re.split(r"\s*[/、;；]\s*", credit) if name)
 
 
-def _versions(title, extra):
-    return {m.group().casefold() for m in VERSION.finditer(f"{title} {extra}")}
-
-
 def _match_rows(rows, proxy):
     pending = [row for row in rows if row["title"] and row["channel"]]
     def match(batch):
@@ -251,9 +310,10 @@ def _match_rows(rows, proxy):
             if not songs:
                 continue
             track = songs[0]
+            edition = recording_editions(row["title"], row.get("_edition", ""))
             if (_key(row["title"]) == _key(track["title"])
                     and _artist_key(row["channel"]) == _artist_key(track["channel"])
-                    and _versions(row["title"], row.get("_edition", "")) == _versions(track["title"], track["album"])):
+                    and edition == recording_editions(track["title"], track["album"])):
                 row["track"] = track
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(match, [pending[i:i+25] for i in range(0, len(pending), 25)]))

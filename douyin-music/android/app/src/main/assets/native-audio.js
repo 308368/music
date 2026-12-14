@@ -97,7 +97,7 @@
       if (event === "disconnect" || state.favoritesState) Player.syncNativeFavorites(state.favoritesState, event);
       if (event === "error") {
         audio.dispatchEvent(new CustomEvent("error", { detail: state.message }));
-      } else if (["sync", "queue", "load", "clear", "disconnect"].includes(event)) {
+      } else if (["sync", "queue", "load", "clear", "disconnect", "heart"].includes(event)) {
         audio.dispatchEvent(new Event("durationchange"));
       } else {
         audio.dispatchEvent(new Event(event));

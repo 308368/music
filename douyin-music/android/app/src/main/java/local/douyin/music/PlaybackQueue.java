@@ -131,6 +131,10 @@ final class PlaybackQueue {
 
     long positionMs() { return positionMs; }
 
+    int remaining() { return tracks.size() - index - 1; }
+
+    boolean isUpcoming(Track track) { return hasCurrent() && tracks.indexOf(track) > index; }
+
     void setPositionMs(long value) {
         positionMs = hasCurrent() ? Math.max(0, Math.min(value, MAX_POSITION_MS)) : 0;
     }
@@ -167,18 +171,38 @@ final class PlaybackQueue {
         return true;
     }
 
-    JSONObject snapshot() {
+    JSONObject snapshot() { return snapshot(false); }
+
+    JSONObject currentOnlySnapshot() { return snapshot(true); }
+
+    private JSONObject snapshot(boolean currentOnly) {
         JSONObject state = new JSONObject();
         JSONArray queue = new JSONArray();
-        for (Track track : tracks) queue.put(track.displayCopy());
+        if (currentOnly) {
+            if (hasCurrent()) queue.put(current().displayCopy());
+        } else {
+            for (Track track : tracks) queue.put(track.displayCopy());
+        }
         put(state, "queue", queue);
-        put(state, "index", index);
+        put(state, "index", currentOnly && hasCurrent() ? 0 : index);
         put(state, "mode", mode.name);
         put(state, "queueCleared", queueCleared);
         put(state, "position", positionMs / 1000.0);
-        put(state, "initialized", initialized);
-        put(state, "shuffleHistory", new JSONArray(shuffleHistory));
+        put(state, "initialized", currentOnly || initialized);
+        if (!currentOnly) put(state, "shuffleHistory", new JSONArray(shuffleHistory));
         return state;
+    }
+
+    void appendHeartBatch(List<Track> batch) {
+        if (batch.isEmpty()) return;
+        int discard = Math.max(0, index - 14);
+        if (discard > 0) {
+            tracks.subList(0, discard).clear();
+            index -= discard;
+        }
+        tracks.addAll(batch);
+        initialized = true;
+        if (!hasCurrent()) select(0, false);
     }
 
     boolean playQueue(JSONArray songs, int startIndex) {

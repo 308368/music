@@ -77,6 +77,67 @@ main {
 
 .view.active { animation: none; }
 .page-title { margin: 0 0 14px; font-size: 22px; letter-spacing: -.025em; }
+.qq-discovery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0 0 14px;
+}
+.qq-discovery-entry {
+  display: grid;
+  grid-template-columns: 19px minmax(0, 1fr) 13px;
+  align-items: center;
+  gap: 7px;
+  min-height: 48px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--round-control);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  text-align: left;
+}
+.qq-discovery-entry:hover, .qq-discovery-entry:active { background: var(--surface-2); }
+.qq-discovery-entry .icon { width: 19px; height: 19px; color: var(--accent); }
+.qq-discovery-entry .icon:last-child { width: 13px; height: 13px; color: var(--muted); }
+.qq-discovery-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.heart-discovery-entry {
+  grid-column: 1 / -1;
+  min-height: 48px;
+  padding-inline: 12px;
+  background: var(--accent-dim);
+  font-size: 14px;
+}
+.qq-page-heading {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 10px;
+  padding-block: 6px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.qq-page-heading .page-title { margin: 0 0 4px; }
+.qq-page-heading p, .qq-status { margin: 0; font-size: 13px; color: var(--muted); }
+.qq-page-heading .icon-button { width: 44px; height: 44px; }
+.qq-back .icon { transform: rotate(180deg); }
+.qq-refresh.is-busy .icon { animation: spin .9s linear infinite; }
+.qq-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 0 4px;
+}
+.qq-toolbar[hidden] { display: none; }
+.qq-count { color: var(--muted); font-size: 12px; text-align: right; }
+.qq-status { margin-top: 12px; }
+.qq-unavailable-song { display: flex; align-items: center; gap: 10px; cursor: default; }
+.qq-unavailable-song .dur { flex: none; }
+.qq-setup a { margin-top: 8px; }
+.qq-key-link { display: inline-grid; place-items: center; min-height: 44px; color: var(--accent); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { .qq-refresh.is-busy .icon { animation: none; } }
 .playlist-feature {
   position: relative;
   isolation: isolate;

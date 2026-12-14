@@ -60,7 +60,9 @@ public final class MainActivity extends Activity {
             NetworkSettings.show(this, () -> {
                 if (playback == null) web.reload();
                 else playback.networkChanged(() -> { if (!isDestroyed()) web.reload(); });
-            }), this::openMusicSource, this::recoverPlayerPage));
+            }, () -> web.evaluateJavascript(
+                    "window.dispatchEvent(new Event('qqrecommendationschanged'))", null)),
+                this::openMusicSource, this::recoverPlayerPage));
         bridge = new AudioBridge(web, PlayerPage.HOME);
         if (playback != null) bridge.setService(playback);
         web.addJavascriptInterface(bridge, "AndroidAudio");

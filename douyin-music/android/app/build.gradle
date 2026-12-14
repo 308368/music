@@ -24,7 +24,7 @@ def syncWebAssets = tasks.register('syncWebAssets', Sync) {
             line.replace('<script src="js/player.js"></script>',
                 '<script src="native-audio.js"></script><script src="phone-player.js"></script><script src="js/player.js"></script>')
                 .replace('<script src="js/app.js"></script>',
-                    '<script src="js/app.js"></script><script src="mini-player.js"></script><script src="phone-home.js"></script><script src="phone-search.js"></script>')
+                    '<script src="js/app.js"></script><script src="mini-player.js"></script><script src="phone-home.js"></script><script src="phone-search.js"></script><script src="phone-recommendations.js"></script>')
                 .replace('<link rel="stylesheet" href="css/app.css">',
                     '<link rel="stylesheet" href="css/app.css"><link rel="stylesheet" href="mini-player.css"><link rel="stylesheet" href="phone-ui.css"><link rel="stylesheet" href="phone-turntable.css"><link rel="stylesheet" href="phone-search.css">')
                 .replace('<title>汽水音乐</title>', '<title>' + androidAppName + '</title>')
@@ -38,11 +38,20 @@ def syncWebAssets = tasks.register('syncWebAssets', Sync) {
                     '<h1 class="title"><svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg>' + androidAppName + '</h1><a class="network-link" href="/network-settings"><svg class="icon" aria-hidden="true"><use href="#i-network"/></svg>网络设置</a>')
                 .replace('<label class="search-shell"',
                     '<h2 class="page-title" id="searchTitle" hidden>搜索</h2><label class="search-shell"')
+                .replace('  </main>',
+                    '    <section class="view qq-recommendations" data-view="qq-daily-mix" aria-label="每日推荐"></section>' +
+                    '<section class="view qq-recommendations" data-view="qq-radio" aria-label="猜你喜欢"></section>  </main>')
+                .replace('<symbol id="i-home"',
+                    '<symbol id="i-daily-mix" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M8 3v4m8-4v4M4 10h16m-11 5h6"/></symbol>' +
+                    '<symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol><symbol id="i-home"')
         }
     }
     filesMatching('js/api.js') {
         filter { line ->
             line.replace('    BASE,', '    BASE, searchTyped: (params, options) => get("/api/search?" + new URLSearchParams(params), options), playlistDetail: (params, options) => get("/api/playlist-detail?" + new URLSearchParams(params), options),')
+                .replace('    health: (options)',
+                    '    qqRecommendations: (mode, options) => get("/api/qq-recommendations?mode=" + encodeURIComponent(mode), { timeout: 45000, ...options }),\n' +
+                    '    health: (options)')
                 .replace('无法连接服务，请确认后端已启动', '无法连接音源，请检查手机网络设置')
                 .replace('get(`/api/playlist?n=${n}`, { timeout: 120000, ...options })',
                     'get(`/api/playlist?n=${n}${options?.refresh ? "&refresh=1" : ""}`, { timeout: 120000, ...options })')
@@ -125,22 +134,24 @@ tasks.register('verifyDebugApkAssets') {
         if (!apks) throw new GradleException("No debug APK listed in ${metadata}")
 
         def androidScripts = ['js/api.js', 'native-audio.js', 'phone-player.js', 'js/player.js',
-                              'js/app.js', 'mini-player.js', 'phone-home.js', 'phone-search.js']
+                              'js/app.js', 'mini-player.js', 'phone-home.js', 'phone-search.js', 'phone-recommendations.js']
         def androidStyles = ['css/app.css', 'mini-player.css', 'phone-ui.css', 'phone-turntable.css', 'phone-search.css']
         def hooks = [
             'index.html': [/\bid\s*=\s*["']searchTitle["']/, /\bid\s*=\s*["']turntable["']/, /\bid\s*=\s*["']recordSearch["']/,
                            /\bid\s*=\s*["']npAttribution["']/, /\bid\s*=\s*["']lyricsTiming["']/,
-                           /\bhref\s*=\s*["']\/network-settings["']/],
+                           /\bhref\s*=\s*["']\/network-settings["']/,
+                           /data-view="qq-daily-mix"/, /data-view="qq-radio"/],
             'js/app.js': [/\binitPhoneSearch\s*\(\s*\)/, /\bloadPhoneHome\s*\(\s*\)/,
                           /#searchTitle/, /#npAttribution/, /\/api\/cover\?id=/, /\/music-source/],
             'js/api.js': [/\bsearchTyped\s*:/, /\bplaylistDetail\s*:/, /\/api\/playlist-detail\?/,
-                          /\bid\s*:\s*song\?\.id/, /alternateIds/, /refresh=1/],
+                          /\bid\s*:\s*song\?\.id/, /alternateIds/, /refresh=1/, /\/api\/qq-recommendations\?mode=/],
             'native-audio.js': [/\bwindow\.Audio\s*=\s*NativeAudio/, /\bwindow\.receiveNativeAudio\s*=/,
                                 /\bbridge\.queueCommand\s*\(/, /\bbridge\.loadWithPreferredSource\s*\(/, /\bfavoritesState\b/],
-            'js/player.js': [/\baudio\.queueCommand\s*\(/, /\bsyncNativeQueue\b/, /\bsyncNativeFavorites\b/],
-            'phone-player.js': [/\bfunction\s+createPhonePlayerSurface\s*\(/],
+            'js/player.js': [/\baudio\.queueCommand\s*\(/, /\bsyncNativeQueue\b/, /\bsyncNativeFavorites\b/, /startHeart/],
+            'phone-player.js': [/\bfunction\s+createPhonePlayerSurface\s*\(/, /setHeartMode/],
             'phone-search.js': [/\bfunction\s+initPhoneSearch\s*\(/],
-            'phone-home.js': [/\bloadPhoneHome\s*=/],
+            'phone-home.js': [/\bloadPhoneHome\s*=/, /openheartmode/],
+            'phone-recommendations.js': [/\bloadPhoneRecommendations\s*=/, /qqrecommendationschanged/],
         ]
         def attribute = { String tag, String name ->
             def match = tag =~ /(?i)(?:\s)${name}\s*=\s*(["'])(.*?)\1/

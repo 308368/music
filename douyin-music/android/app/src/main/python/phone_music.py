@@ -26,6 +26,8 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 LEGACY_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 TIME_TAG = re.compile(r"(?m)^\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]")
 RECOMMENDATIONS_LOCK = threading.Lock()
+_HOT_CHART_LOCK = threading.Lock()
+_QQ_MATCH_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qq-track-match")
 _LYRICS_WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="song-lyrics")
 _LYRICS_SLOTS = threading.BoundedSemaphore(4)
 _LYRICS_LOOKUP_SECONDS = 18
@@ -121,11 +123,24 @@ def _search(query, proxy, cache_period):
     return results
 
 
-def _monthly_recommendations(year, month, proxy):
+@lru_cache(maxsize=8)
+def _fetch_public_hot_chart(day, proxy):
     from douyin_trends import fetch_playlist
 
     with _session(proxy) as session:
-        playlist_name, playlist_owner, candidates = fetch_playlist(session, year, month)
+        playlist_name, playlist_owner, candidates = fetch_playlist(session, day.year, day.month)
+    return f"汽水音乐 · {playlist_name}" + (f" · {playlist_owner}" if playlist_owner else ""), candidates
+
+
+def _public_hot_chart(day, proxy, refresh=False):
+    with _HOT_CHART_LOCK:
+        if refresh:
+            _fetch_public_hot_chart.cache_clear()
+        return _fetch_public_hot_chart(day, proxy)
+
+
+def _monthly_recommendations(year, month, proxy, *, day=None, refresh=False):
+    source, candidates = _public_hot_chart(day or date(year, month, 1), proxy, refresh)
 
     queries = []
     seen = set()
@@ -159,34 +174,45 @@ def _monthly_recommendations(year, month, proxy):
         if len(results) >= 20:
             break
     return {
-        "source": f"汽水音乐 · {playlist_name}" + (f" · {playlist_owner}" if playlist_owner else ""),
+        "source": source,
+        "chart": candidates[:100],
         "results": _track_items(results, 20),
     }
 
 
+def _daily_chart_cache_key(day, proxy):
+    return [day.isoformat(), sha256(proxy.encode("utf-8")).hexdigest(), "qishui-single-playlist"]
+
+
+def _cached_daily_chart(day, proxy, cache_dir):
+    if not cache_dir:
+        return {}
+    try:
+        with open(os.path.join(cache_dir, "douyin-recommendations.json"), encoding="utf-8") as handle:
+            cached = json.load(handle)
+        if isinstance(cached, dict) and cached.get("key") == _daily_chart_cache_key(day, proxy):
+            data = cached.get("data")
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 def _daily_recommendations(day, proxy, cache_dir, refresh):
     if not cache_dir:
-        return _monthly_recommendations(day.year, day.month, proxy)
+        return _monthly_recommendations(day.year, day.month, proxy, day=day, refresh=refresh)
     cache_path = os.path.join(cache_dir, "douyin-recommendations.json")
     temp_path = cache_path + ".tmp"
-    key = [day.isoformat(), sha256(proxy.encode("utf-8")).hexdigest(), "qishui-single-playlist"]
+    key = _daily_chart_cache_key(day, proxy)
     with RECOMMENDATIONS_LOCK:
-        previous = None
-        try:
-            with open(cache_path, encoding="utf-8") as handle:
-                cached = json.load(handle)
-            if isinstance(cached, dict) and cached.get("key") == key:
-                data = cached.get("data")
-                if (isinstance(data, dict) and isinstance(data.get("source"), str)
-                        and isinstance(data.get("results"), list) and data["results"]):
-                    previous = data
-        except (OSError, ValueError):
-            pass
+        data = _cached_daily_chart(day, proxy, cache_dir)
+        previous = data if isinstance(data.get("source"), str) and isinstance(data.get("results"), list) and data["results"] else None
         if previous is not None and not refresh:
             return previous
 
         try:
-            results = _monthly_recommendations(day.year, day.month, proxy)
+            results = _monthly_recommendations(day.year, day.month, proxy, day=day, refresh=refresh)
         except (OSError, ValueError, requests.RequestException) as error:
             if previous is None:
                 raise
@@ -310,6 +336,78 @@ def _resolve(track_number, proxy_url):
 
 def _name(value):
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _match_neko_catalogue_batch(indexed_songs, proxy):
+    from song_search import recording_editions
+
+    batch = [{"title": song["title"], "artist": song["channel"]} for _, song in indexed_songs]
+    try:
+        response = _request("/api/music/search", proxy, payload={"items": batch})
+        tracks = response.get("results")
+        if not isinstance(tracks, list) or len(tracks) != len(batch):
+            return {}, True
+    except (OSError, ValueError, requests.RequestException):
+        return {}, True
+
+    matches = {}
+    for (index, song), raw in zip(indexed_songs, tracks):
+        if not isinstance(raw, dict):
+            continue
+        track = _track_items([raw], 1)
+        if not track:
+            continue
+        track = track[0]
+        edition = recording_editions(song["title"], "")
+        if (_name(track["title"]) == _name(song["title"])
+                and _name(track["channel"]) == _name(song["channel"])
+                and edition == recording_editions(track["title"], track["album"])):
+            matches[index] = {**track, **song, "rank": index + 1}
+    return matches, False
+
+
+def qq_recommendations(mode, key, proxy=""):
+    from qq_music import recommendations
+
+    with _session(proxy) as session:
+        status, songs = recommendations(session, mode, key)
+    payload = {"status": status, "results": songs}
+    searchable = [
+        (index, song) for index, song in enumerate(songs)
+        if song["channel"] and len(song["title"]) <= 120 and len(song["channel"]) <= 120
+        and not CONTROL.search(song["title"]) and not CONTROL.search(song["channel"])
+    ]
+    batches = [
+        _QQ_MATCH_WORKERS.submit(_match_neko_catalogue_batch, searchable[offset:offset + 25], proxy)
+        for offset in range(0, len(searchable), 25)
+    ]
+    for future in batches:
+        matches, incomplete = future.result()
+        for index, track in matches.items():
+            songs[index] = track
+        if incomplete:
+            payload["matchingIncomplete"] = True
+    return _json(payload)
+
+
+def local_recommendations(evidence_json, proxy="", device_date="", cache_dir="",
+                          jamendo_client_id="", gd_upstream="netease", files_dir="", legacy_json="[]"):
+    from listening_recommendations import recommend
+
+    today = date.fromisoformat(device_date) if device_date else date.today()
+    providers = _providers(jamendo_client_id, gd_upstream, files_dir)
+    return _json(recommend(evidence_json, legacy_json, proxy, today, cache_dir, providers))
+
+
+def heart_recommendations(evidence_json, proxy="", device_date="", cache_dir="",
+                          jamendo_client_id="", gd_upstream="netease", files_dir="",
+                          exclusions_json="[]", session_evidence_json="[]", legacy_json="[]"):
+    from listening_recommendations import recommend
+
+    today = date.fromisoformat(device_date) if device_date else date.today()
+    providers = _providers(jamendo_client_id, gd_upstream, files_dir)
+    return _json(recommend(evidence_json, legacy_json, proxy, today, cache_dir, providers,
+                           exclusions_json=exclusions_json, session_evidence_json=session_evidence_json))
 
 
 def _resolve_neko_match(title, artist, album, proxy_url, duration_ms=0):

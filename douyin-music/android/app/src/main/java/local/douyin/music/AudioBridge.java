@@ -164,6 +164,7 @@ public final class AudioBridge {
             case "appendNext": case "clearQueue": case "removeQueueItem": case "moveQueueItem":
             case "next": case "prev": case "toggle": case "retry": case "cycleMode":
             case "restoreFavorites": case "toggleFavorite":
+            case "startHeart": case "stopHeart": case "retryHeart":
                 break;
             default: return false;
         }

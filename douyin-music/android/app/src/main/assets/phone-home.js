@@ -30,7 +30,11 @@ const loadPhoneHome = (() => {
   }
 
   function buildHome(view) {
-    view.innerHTML = `<div class="playlist-feature">
+    view.innerHTML = `<nav class="qq-discovery" aria-label="推荐歌单">
+      <button class="qq-discovery-entry heart-discovery-entry" id="openHeartMode" type="button">${icon("heart")}心动模式${icon("chevron")}</button>
+      <button class="qq-discovery-entry" id="openDailyMix" type="button">${icon("daily-mix")}每日推荐${icon("chevron")}</button>
+      <button class="qq-discovery-entry" id="openRadio" type="button">${icon("wave")}猜你喜欢${icon("chevron")}</button>
+    </nav><div class="playlist-feature">
       <canvas width="860" height="460" aria-hidden="true"></canvas>
       <div class="playlist-heading">
         <div><h2>本月抖音热曲</h2><p id="homePeriod"></p><p id="homePlaylist" hidden></p><p id="homeStatus" role="status"></p></div>
@@ -39,6 +43,9 @@ const loadPhoneHome = (() => {
       <button class="play-all" id="homePlayAll" type="button" disabled>${icon("play")}播放全部</button>
     </div><div id="homeResults"></div>`;
     paintSignal($("canvas", view));
+    $("#openHeartMode", view).addEventListener("click", () => window.dispatchEvent(new Event("openheartmode")));
+    $("#openDailyMix", view).addEventListener("click", () => go("qq-daily-mix", { historyMode: "push" }));
+    $("#openRadio", view).addEventListener("click", () => go("qq-radio", { historyMode: "push" }));
     $("#homeRefresh", view).addEventListener("click", () => load(true));
     $("#homePlayAll", view).addEventListener("click", () => Player.playQueue(tracks));
   }

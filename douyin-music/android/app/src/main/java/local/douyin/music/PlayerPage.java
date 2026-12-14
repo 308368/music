@@ -69,6 +69,7 @@ final class PlayerPage extends WebViewClient {
             return "/song".equals(path) && query != null && query.matches("id=[1-9][0-9]{0,19}");
         }
         if (query != null) return false;
+        if ("y.qq.com".equals(host)) return "/n/ryqq_v2/qqmusic_skills".equals(path);
         if ("music.gdstudio.xyz".equals(host)) return "/".equals(path);
         if ("www.musictrove.cn".equals(host)) return path.matches("/[1-9]\\d{0,7}\\.htm");
         if ("www.bilibili.com".equals(host)) return path.matches("/video/BV[A-Za-z0-9]{10}/");
@@ -103,12 +104,21 @@ final class PlayerPage extends WebViewClient {
             case "/js/app.js":
             case "/mini-player.js":
             case "/phone-home.js":
+            case "/phone-recommendations.js":
             case "/phone-search.js":
             case "/phone-player.js":
             case "/native-audio.js": return asset(path.substring(1), "application/javascript");
             case "/api/cover":
                 if (request.isForMainFrame()) return failure(403);
                 return providerCover(uri.getEncodedQuery());
+            case "/api/qq-recommendations":
+                if (request.isForMainFrame()) return failure(403);
+                try {
+                    return json(200, PhoneMusic.qqRecommendations(context, uri.getQueryParameter("mode")));
+                } catch (RuntimeException error) {
+                    android.util.Log.w("PhoneMusic", "QQ Music recommendations unavailable");
+                    return failure(503);
+                }
             case "/api/playlist":
             case "/api/playlist-detail":
             case "/api/search":

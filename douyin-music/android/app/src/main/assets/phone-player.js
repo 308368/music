@@ -16,20 +16,27 @@ function createPhonePlayerSurface(page, background, searchSong, dismiss) {
   const trackControls = $$("#pPrev, #pNext, #pPlay, #pFav, #npMode, #npPrev, #npNext, #npPlay, #npFav, #npLyricsToggle, #npCover");
   let queueBackPending = false;
   let lyricsVisible = false;
+  let heartMode = false;
+  let heartPending = false;
   function syncPlayback() {
     deck.hidden = lyricsVisible;
     const song = Player.current();
-    const error = Player.error;
+    const error = heartPending ? "" : Player.error;
+    const heartError = heartMode && !heartPending ? Player.audio.state?.heartError : "";
+    const awaitingSongs = heartMode && (heartPending || !song);
+    page.classList.toggle("heart-awaiting", awaitingSongs);
     const canSeek = Boolean(song) && Player.audio.readyState > 0 && Number.isFinite(Player.duration) && Player.duration > 0;
     seekControls.forEach(control => { control.disabled = !canSeek; });
     const attempt = Player.audio.state?.sourceAttempt || 0;
-    const message = error || (Player.waiting && attempt > 1 ? `正在尝试第 ${attempt} 个音源…` : "");
+    const findingSongs = heartMode && (awaitingSongs || (Player.audio.ended && Player.audio.state?.heartLoading));
+    const message = error || heartError || (findingSongs ? "正在寻找适合你的热歌…" :
+      Player.waiting && attempt > 1 ? `正在尝试第 ${attempt} 个音源…` : "");
     if (errorStatus.textContent !== message) errorStatus.textContent = message;
     errorStatus.hidden = !message;
-    retryButton.hidden = !song || !Player.paused || !error;
-    searchButton.hidden = retryButton.hidden || !searchSong || !songTitle(song);
+    retryButton.hidden = !heartError && (!song || !Player.paused || !error);
+    searchButton.hidden = heartMode || retryButton.hidden || !searchSong || !songTitle(song);
     const active = !document.hidden && isOpen() && !deck.hidden && Boolean(song)
-      && !Player.paused && !Player.waiting && !Player.audio.ended && !message;
+      && !heartPending && !Player.paused && !Player.waiting && !Player.audio.ended && !error;
     if (active === deck.classList.contains("is-playing")) return;
     deck.classList.toggle("is-playing", active);
     if (!active) {
@@ -46,7 +53,9 @@ function createPhonePlayerSurface(page, background, searchSong, dismiss) {
 
   retryButton.addEventListener("click", () => {
     if (retryButton.hidden) return;
-    if (Player.audio.queueCommand) {
+    if (heartMode && Player.audio.state?.heartError && !Player.error) {
+      if (!Player.retryHeart()) return;
+    } else if (Player.audio.queueCommand) {
       if (!Player.audio.queueCommand("retry", { ticket: Player.audio.ticket })) return;
     } else Player.toggle();
     retryButton.hidden = true;
@@ -65,7 +74,7 @@ function createPhonePlayerSurface(page, background, searchSong, dismiss) {
 
   function setQueueOpen(open) {
     queueBackPending = false;
-    if (open && !isOpen()) return;
+    if (open && (!isOpen() || heartMode)) return;
     if (open === queuePanel.classList.contains("open")) return;
     queuePanel.classList.toggle("open", open);
     queuePanel.inert = !open;
@@ -78,7 +87,7 @@ function createPhonePlayerSurface(page, background, searchSong, dismiss) {
       $(".queue-item.active", queuePanel)?.scrollIntoView({ block: "nearest" });
     } else {
       editor.cancelEdits(false);
-      if (isOpen()) queueToggle.focus({ preventScroll: true });
+      if (isOpen() && !heartMode) queueToggle.focus({ preventScroll: true });
     }
   }
 
@@ -94,6 +103,7 @@ function createPhonePlayerSurface(page, background, searchSong, dismiss) {
   }
 
   function toggleQueue() {
+    if (heartMode) return;
     if (closeQueue()) return;
     if (!isOpen()) return;
     history.pushState({ ...history.state, playerQueue: true }, "");
@@ -120,7 +130,18 @@ function createPhonePlayerSurface(page, background, searchSong, dismiss) {
   });
 
   return {
-    isOpen, setQueueOpen, toggleQueue, syncPlayback, renderQueue: editor.render,
+    isOpen, setQueueOpen, toggleQueue, syncPlayback,
+    renderQueue() { if (!heartMode) editor.render(); },
+    setHeartMode(active, pending) {
+      if (heartMode === active && heartPending === pending) return;
+      heartMode = active;
+      heartPending = pending;
+      page.classList.toggle("heart-mode", active);
+      if (active) setQueueOpen(false);
+      $("#recordPageTitle").textContent = active ? "心动模式" : "正在播放";
+      pageClose.setAttribute("aria-label", active ? "退出心动模式" : "收起播放页");
+      syncPlayback();
+    },
     handleQueueEscape() {
       if (!queuePanel.classList.contains("open")) return false;
       return editor.cancelEdits(true) || closeQueue();

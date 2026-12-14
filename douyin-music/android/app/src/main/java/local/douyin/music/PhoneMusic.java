@@ -35,6 +35,20 @@ final class PhoneMusic {
                 context.getFilesDir().getAbsolutePath()).toString();
     }
 
+    static String qqRecommendations(Context context, String mode) {
+        return provider(context).callAttr("qq_recommendations", mode == null ? "" : mode,
+                QqMusicCredential.read(context), NetworkSettings.proxyUrl(context)).toString();
+    }
+
+    static String heartRecommendations(Context context, String exclusions, String batchBaseline, String legacy) {
+        String evidence = ListeningStats.evidence(context);
+        return provider(context).callAttr("heart_recommendations", evidence,
+                NetworkSettings.proxyUrl(context), LocalDate.now().toString(),
+                context.getCacheDir().getAbsolutePath(), NetworkSettings.jamendoClientId(context),
+                NetworkSettings.gdUpstream(context), context.getFilesDir().getAbsolutePath(),
+                exclusions, HeartListeningEvidence.since(evidence, batchBaseline, exclusions), legacy).toString();
+    }
+
     static List<PyObject> cover(Context context, String query) {
         return provider(context).callAttr("cover", query == null ? "" : query,
                 NetworkSettings.proxyUrl(context), NetworkSettings.jamendoClientId(context),

@@ -18,16 +18,21 @@ const userErrorMessage = (value) => {
 const loadingState = (label) => `<div class="loading" role="status"><span class="spinner"></span><span>${label}</span></div>`;
 const errorState = (title, detail, action) => `<div class="empty-state error-state">${icon("refresh")}<p>${esc(title)}</p><span>${esc(userErrorMessage(detail))}</span><button class="secondary-button retry" type="button">${esc(action)}</button></div>`;
 
+const isRecommendationView = (view) => typeof phoneRecommendationMode === "function" && Boolean(phoneRecommendationMode(view));
+const isAppView = (view) => ["home", "search", "profile"].includes(view) || isRecommendationView(view);
+
 function go(view, { focusSearch = true, historyMode = "replace" } = {}) {
+  const recommendation = isRecommendationView(view);
   $$(".view").forEach((el) => el.classList.toggle("active", el.dataset.view === view));
-  $$(".tab").forEach((tab) => { const active = tab.dataset.go === view; tab.classList.toggle("active", active); active ? tab.setAttribute("aria-current", "page") : tab.removeAttribute("aria-current"); });
+  $$(".tab").forEach((tab) => { const active = tab.dataset.go === (recommendation ? "home" : view); tab.classList.toggle("active", active); active ? tab.setAttribute("aria-current", "page") : tab.removeAttribute("aria-current"); });
   $(".topbar .title").textContent = ({ home: "汽水音乐", search: "搜索", profile: "我的音乐" })[view];
   $("#searchShell").hidden = view !== "search";
   if (view === "search" && focusSearch) setTimeout(() => $("#searchInput")?.focus(), 50);
   if (view === "profile") renderProfile();
-  if (historyMode === "push") history.pushState({ view }, "", `#${view}`);
+  if (historyMode === "push") history.pushState(recommendation ? { view, backToHome: true } : { view }, "", `#${view}`);
   else if (historyMode === "replace") history.replaceState({ view }, "", `#${view}`);
   $("#mainContent").scrollTo({ top: 0, behavior: "instant" });
+  if (recommendation) loadPhoneRecommendations(view);
 }
 
 const songCard = (song, index) => `<button class="song-card" type="button" data-index="${index}" data-id="${esc(song.id)}" aria-label="播放 ${esc(song._title || song.title)}">
@@ -140,6 +145,9 @@ function bindPlayerBar(searchByTitle) {
     ? createPhonePlayerSurface(nowPlaying, backgroundSurfaces, searchByTitle ? searchFailedSong : null, () => closeNowPlaying())
     : null;
   let pendingSongSearch;
+  let heartVisible = false;
+  let heartPending = false;
+  let heartLeaving = false;
   const isNowPlayingOpen = () => phone ? phone.isOpen() : !nowPlaying.hidden;
   let queueSignature = "";
   let seekDragging = false;
@@ -382,6 +390,23 @@ function bindPlayerBar(searchByTitle) {
     $(".queue-item", queueList).forEach((item) => item.addEventListener("click", () => Player.playIndex(Number(item.dataset.queueIndex))));
   };
   const detailUrl = (song) => song ? `#song/${encodeURIComponent(song.id)}` : "#now-playing";
+  const openHeartPage = (updateHistory) => {
+    heartVisible = true;
+    phone.setHeartMode(true, heartPending);
+    setLyricsOpen(false);
+    if (updateHistory) history.pushState({ nowPlaying: true, heartMode: true, view: history.state?.view || "home" }, "", "#heart-mode");
+    if (!isNowPlayingOpen()) phone.open();
+  };
+  const startHeartMode = () => {
+    if (!phone || heartVisible || heartLeaving) return;
+    heartPending = true;
+    if (!Player.startHeart()) {
+      heartPending = false;
+      toast("暂时无法开启心动模式，请重试");
+      return;
+    }
+    if (!heartVisible) openHeartPage(true);
+  };
   const openNowPlaying = ({ updateHistory = true } = {}) => {
     if (!Player.current()) return;
     if (isNowPlayingOpen()) return;
@@ -402,6 +427,17 @@ function bindPlayerBar(searchByTitle) {
   const closeNowPlaying = ({ fromHistory = false } = {}) => {
     if (!isNowPlayingOpen()) return;
     if (!fromHistory && history.state?.nowPlaying) { history.back(); return; }
+    if (heartVisible) {
+      heartVisible = heartPending = false;
+      heartLeaving = true;
+      if (!Player.stopHeart()) {
+        heartLeaving = false;
+        openHeartPage(!history.state?.heartMode);
+        toast("暂时无法退出心动模式，请重试");
+        return;
+      }
+      phone.setHeartMode(false, false);
+    }
     stopBrowsingLyrics();
     if (phone) { phone.close(); return; }
     nowPlaying.classList.remove("open");
@@ -477,6 +513,15 @@ function bindPlayerBar(searchByTitle) {
     if (!phone?.handleQueueEscape()) closeNowPlaying();
   });
   window.addEventListener("popstate", (event) => {
+    if (phone && event.state?.heartMode) {
+      if (heartVisible || (Player.audio.state?.heartMode && !heartLeaving)) {
+        openHeartPage(false);
+        return;
+      }
+      history.replaceState({ view: "home" }, "", "#home");
+      go("home", { historyMode: "pop" });
+      return;
+    }
     if (event.state?.nowPlaying) {
       openNowPlaying({ updateHistory: false });
       const song = Player.current();
@@ -494,14 +539,22 @@ function bindPlayerBar(searchByTitle) {
         const title = pendingSongSearch;
         pendingSongSearch = null;
         startSongSearch(title);
-      } else if (phone && ["home", "search", "profile"].includes(event.state?.view)
+      } else if (phone && isAppView(event.state?.view)
           && $(".view.active")?.dataset.view !== event.state.view) {
         go(event.state.view, { focusSearch: false, historyMode: "pop" });
       }
     }
   });
+  if (phone) window.addEventListener("openheartmode", startHeartMode);
   let hadPhoneTrack;
   Player.on(() => {
+    if (phone && Player.audio.state?.heartMode && !heartLeaving) {
+      heartPending = false;
+      if (!heartVisible) openHeartPage(!history.state?.heartMode);
+      else phone.setHeartMode(true, false);
+    } else if (heartLeaving && Player.audio.state?.heartMode === false) {
+      heartLeaving = false;
+    }
     const song = Player.current();
     if (phone && hadPhoneTrack !== Boolean(song)) {
       hadPhoneTrack = Boolean(song);
@@ -525,7 +578,7 @@ function bindPlayerBar(searchByTitle) {
         npPlay.setAttribute("aria-label", "播放");
         npPlay.classList.remove("waiting");
         setFavoriteButton(npFav, false);
-        if (isNowPlayingOpen() && history.state?.nowPlaying) history.replaceState(history.state, "", detailUrl(null));
+        if (!heartVisible && isNowPlayingOpen() && history.state?.nowPlaying) history.replaceState(history.state, "", detailUrl(null));
       }
     }
     if (!song) {
@@ -552,7 +605,7 @@ function bindPlayerBar(searchByTitle) {
     syncModeButton();
     if (lyricsOpen && lyricsSongId !== song.id) loadLyrics(song);
     updateActiveLyric();
-    if (isNowPlayingOpen() && history.state?.nowPlaying && location.hash !== detailUrl(song)) history.replaceState({ ...history.state, nowPlaying: true }, "", detailUrl(song));
+    if (!heartVisible && isNowPlayingOpen() && history.state?.nowPlaying && location.hash !== detailUrl(song)) history.replaceState({ ...history.state, nowPlaying: true }, "", detailUrl(song));
     renderQueue();
     phone?.syncPlayback();
   });
@@ -571,7 +624,10 @@ document.addEventListener("DOMContentLoaded", () => {
   Player.audio.addEventListener("nextunavailable", () => toast("暂时无法加入播放队列，请重试"));
   const searchByTitle = typeof initPhoneSearch === "function" ? initPhoneSearch() : null;
   if (!searchByTitle) $("#searchInput").addEventListener("input", (event) => onSearchInput(event.target.value));
-  $$(".tab").forEach((tab) => tab.addEventListener("click", () => go(tab.dataset.go)));
+  $$(".tab").forEach((tab) => tab.addEventListener("click", () => {
+    if (tab.dataset.go === "home" && history.state?.backToHome) history.back();
+    else go(tab.dataset.go);
+  }));
   const requested = location.hash.slice(1);
   const detailMatch = requested.match(/^song\/(.+)$/);
   let highlightedId;
@@ -583,7 +639,10 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
   const playerUi = bindPlayerBar(searchByTitle);
-  go(["home", "search", "profile"].includes(requested) ? requested : history.state?.view || "home");
+  const startView = isAppView(requested) ? requested : history.state?.view;
+  go(isAppView(startView) ? startView : "home", {
+    historyMode: history.state?.backToHome && requested === startView ? "pop" : "replace",
+  });
   if (detailMatch) {
     let requestedId = "";
     try { requestedId = decodeURIComponent(detailMatch[1]); } catch {}

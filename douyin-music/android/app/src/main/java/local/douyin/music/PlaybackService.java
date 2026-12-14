@@ -37,6 +37,8 @@ import org.json.JSONObject;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -52,6 +54,10 @@ public final class PlaybackService extends Service {
     private static final String TAG = "MusicPlayback";
     private static final long SOURCE_TIMEOUT_MS = 12000;
     private static final long SAVE_PROGRESS_MS = 5000;
+    private static final long HEART_RETRY_MS = 6000;
+    private static final long HEART_BUFFER_PREPARE_MS = 25_000;
+    private static final long HEART_BUFFER_KEEP_MS = 600_000;
+    private static final int HEART_BUFFER_ATTEMPTS = 2;
     private static final String QUEUE_KEY = "queue";
     private static final String FAVORITES_KEY = "favorites";
     private static final String FAVORITE_ADD = "favorite-add";
@@ -62,6 +68,10 @@ public final class PlaybackService extends Service {
     private final ThreadPoolExecutor artworkWorker = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(1), task -> new Thread(task, "music-artwork"),
             new ThreadPoolExecutor.DiscardOldestPolicy());
+    private final ThreadPoolExecutor recommendationWorker = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+            new LinkedBlockingQueue<>(1), task -> new Thread(task, "heart-recommendations"));
+    private final ThreadPoolExecutor heartAudioWorker = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(1), task -> new Thread(task, "heart-audio"));
     private HandlerThread thread;
     private Handler worker;
     private Listener listener;
@@ -79,8 +89,11 @@ public final class PlaybackService extends Service {
         .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
 
     // The following decoder and playback state are owned by the audio thread.
-    private final PlaybackQueue queue = new PlaybackQueue();
+    private PlaybackQueue queue = new PlaybackQueue();
+    private HeartPlayback heart;
+    private HeartAudioBuffer heartAudio;
     private final PlaybackFavorites favorites = new PlaybackFavorites();
+    private ListeningStats listeningStats;
     private JSONObject queueSnapshot;
     private JSONObject favoritesSnapshot;
     private long favoritesRevision;
@@ -107,6 +120,27 @@ public final class PlaybackService extends Service {
     private String artworkKey = "";
     private long artworkGeneration;
     private FutureTask<Void> artworkRequest;
+
+    private final class HeartAudioBuffer {
+        final HeartPlayback session;
+        final PlaybackQueue.Track track;
+        FutureTask<Void> request;
+        MediaPlayer player;
+        String url = "";
+        JSONObject metadata;
+        int attempt;
+        long readyAt;
+        final Runnable timeout = () -> {
+            if (!ownsHeartAudio(this)) return;
+            if (metadata == null) heartAudioFailed(this);
+            else clearHeartAudio();
+        };
+
+        HeartAudioBuffer(HeartPlayback session, PlaybackQueue.Track track) {
+            this.session = session;
+            this.track = track;
+        }
+    }
 
     @Override public void onCreate() {
         super.onCreate();
@@ -139,6 +173,7 @@ public final class PlaybackService extends Service {
         registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
         queueStore = getSharedPreferences("native_playback", MODE_PRIVATE);
         favoritesStore = getSharedPreferences("native_favorites", MODE_PRIVATE);
+        listeningStats = new ListeningStats(this);
         worker.post(this::restoreQueueOnWorker);
     }
 
@@ -151,7 +186,8 @@ public final class PlaybackService extends Service {
         Uri commandTarget = intent == null ? null : intent.getData();
         if (action != null) worker.post(() -> {
             if (destroyed) return;
-            if (source.isEmpty() || commandTarget == null || !ticket.equals(commandTarget.getSchemeSpecificPart())) {
+            if ((source.isEmpty() && heart == null) || commandTarget == null
+                    || !ticket.equals(commandTarget.getSchemeSpecificPart())) {
                 if (!foreground && !showNotification) stopSelfResult(startId);
                 return;
             }
@@ -201,7 +237,29 @@ public final class PlaybackService extends Service {
 
     private void queueCommandOnWorker(String command, JSONObject data) {
         if (data == null) data = new JSONObject();
+        if (heart != null) {
+            switch (command) {
+                case "restore":
+                    if (heart.normalQueue.initialize(data)) persistNormalQueue(heart.normalQueue);
+                    return;
+                case "seedQueue":
+                    if (heart.normalQueue.seedQueue(data.optJSONArray("queue"))) persistNormalQueue(heart.normalQueue);
+                    return;
+                case "playQueue": case "playIndex": case "playSong": case "appendNext":
+                case "clearQueue": case "removeQueueItem": case "moveQueueItem": case "cycleMode":
+                    return;
+            }
+        }
         switch (command) {
+            case "startHeart":
+                if (heart == null) startHeart(data);
+                break;
+            case "stopHeart":
+                if (heart != null) stopHeart();
+                break;
+            case "retryHeart":
+                if (heart != null) retryHeart();
+                break;
             case "restore":
                 if (queue.initialize(data)) {
                     commitQueueChange();
@@ -250,18 +308,17 @@ public final class PlaybackService extends Service {
                 skipOnWorker(false, false);
                 break;
             case "prev":
-                if (data.optBoolean("skipRestart") && queue.isInitialized()) {
-                    applyQueueAction(queue.previous(0), true, false);
-                } else {
-                    skipOnWorker(true, false);
-                }
+                skipOnWorker(true, false, data.optBoolean("skipRestart"));
                 break;
             case "toggle":
                 if (wantsPlay) pauseOnWorker(false);
                 else playOnWorker();
                 break;
             case "retry":
-                if (!playbackError.isEmpty() && ticket.equals(data.optString("ticket"))) playOnWorker();
+                if (!playbackError.isEmpty() && ticket.equals(data.optString("ticket"))) {
+                    if (heart != null) heart.unplayable = 0;
+                    playOnWorker();
+                }
                 break;
             case "cycleMode":
                 queue.cycleMode();
@@ -277,6 +334,256 @@ public final class PlaybackService extends Service {
                 else favoriteChanged(added ? "favoriteadded" : "favoriteremoved");
                 break;
         }
+    }
+
+    private void startHeart(JSONObject data) {
+        if (queue.hasCurrent()) queue.setPositionMs(position());
+        if (queue.isInitialized()) {
+            // The normal queue is the only queue stored on disk, including during heart playback.
+            queueStore.edit().putString(QUEUE_KEY, queue.snapshot().toString()).commit();
+        }
+        boolean resumeNormal = wantsPlay || resumeOnGain;
+        resetCurrent();
+        heart = new HeartPlayback(queue, resumeNormal, ListeningStats.evidence(this), data.optJSONArray("legacy"));
+        queue = heart.queue;
+        ticket = activeTicket = UUID.randomUUID().toString();
+        wantsPlay = true;
+        commitQueueChange();
+        requestHeartBatch();
+        updateSession();
+    }
+
+    private void stopHeart() {
+        HeartPlayback stopped = heart;
+        clearHeartAudio();
+        if (stopped.request != null) {
+            stopped.request.cancel(true);
+            recommendationWorker.purge();
+        }
+        worker.removeCallbacks(heartRetry);
+        resetCurrent();
+        heart = null;
+        queue = stopped.normalQueue;
+        if (!queue.isInitialized()) queue.initialize(queue.snapshot());
+        commitQueueChange();
+        if (queue.hasCurrent()) selectQueueTrack(stopped.resumeNormal);
+        else {
+            ticket = activeTicket = UUID.randomUUID().toString();
+            clearOnWorker("queue");
+        }
+    }
+
+    private void requestHeartBatch() {
+        HeartPlayback run = heart;
+        if (run == null || run.request != null || SystemClock.elapsedRealtime() < run.retryAfter) return;
+        listeningStats.flush();
+        String currentEvidence = ListeningStats.evidence(this);
+        String baseline = run.batchBaseline;
+        String exclusions = run.exclusions();
+        run.request = new FutureTask<>(() -> {
+            JSONObject result = null;
+            try {
+                result = new JSONObject(PhoneMusic.heartRecommendations(this, exclusions, baseline, run.legacy));
+            } catch (RuntimeException | JSONException failure) {
+                Log.w(TAG, "Heart recommendations unavailable");
+            }
+            JSONObject response = result;
+            worker.post(() -> receiveHeartBatch(run, currentEvidence, response));
+            return null;
+        });
+        try {
+            recommendationWorker.execute(run.request);
+            if (run.awaitingTrack) emit("waiting");
+        } catch (RejectedExecutionException unavailable) {
+            receiveHeartBatch(run, currentEvidence, null);
+        }
+    }
+
+    private void receiveHeartBatch(HeartPlayback run, String baseline, JSONObject response) {
+        if (destroyed || heart != run) return;
+        run.request = null;
+        boolean hadCurrent = queue.hasCurrent();
+        if (response != null && "ok".equals(response.optString("status"))
+                && run.append(response.optJSONArray("results"), baseline)) {
+            run.failures = 0;
+            run.retryAfter = 0;
+            run.error = "";
+            if (run.awaitingTrack && (!hadCurrent || wantsPlay)) {
+                if (hadCurrent) queue.next(false);
+                run.awaitingTrack = false;
+                commitQueueChange();
+                selectQueueTrack(wantsPlay);
+            } else {
+                recordQueueEdit();
+                prebufferHeartAudio(run);
+            }
+            return;
+        }
+        run.failures++;
+        run.retryAfter = SystemClock.elapsedRealtime() + HEART_RETRY_MS;
+        run.error = hadCurrent ? "暂时没有更多心动推荐" : "暂时无法获取心动推荐";
+        if (run.awaitingTrack && wantsPlay) waitForHeartRetry();
+        else if (run.awaitingTrack) emit("queue");
+    }
+
+    private void prebufferHeartAudio(HeartPlayback run) {
+        PlaybackQueue.Track track = run.upcomingBatchStart();
+        if (track == null || (heartAudio != null && heartAudio.track == track)) return;
+        clearHeartAudio();
+        heartAudio = new HeartAudioBuffer(run, track);
+        resolveHeartAudio(heartAudio, "");
+    }
+
+    private boolean ownsHeartAudio(HeartAudioBuffer buffer) {
+        return !destroyed && heartAudio == buffer && heart == buffer.session;
+    }
+
+    private void resolveHeartAudio(HeartAudioBuffer buffer, String failedUrl) {
+        PlaybackQueue.Track track = buffer.track;
+        buffer.attempt++;
+        buffer.request = new FutureTask<>(() -> {
+            String url;
+            try {
+                if (failedUrl.isEmpty()) {
+                    String sourceUrl = PlayerPage.HOME + "api/proxy?id=" + track.id;
+                    url = PhoneMusic.playbackUrl(this, sourceUrl, track.title, track.artist, track.album,
+                            track.durationMs, track.alternateIds, track.preferredSourceId, track.preferredSourceVerifiedAt);
+                } else url = PhoneMusic.nextPlaybackUrl(failedUrl);
+            } catch (RuntimeException failure) {
+                url = "";
+            }
+            String resolved = url;
+            if (!Thread.currentThread().isInterrupted()) worker.post(() -> openHeartAudio(buffer, resolved));
+            return null;
+        });
+        try {
+            heartAudioWorker.execute(buffer.request);
+            worker.postDelayed(buffer.timeout, HEART_BUFFER_PREPARE_MS);
+        } catch (RejectedExecutionException ignored) {
+            clearHeartAudio();
+        }
+    }
+
+    private void openHeartAudio(HeartAudioBuffer buffer, String url) {
+        if (!ownsHeartAudio(buffer)) return;
+        buffer.request = null;
+        if (url.isEmpty()) {
+            clearHeartAudio();
+            return;
+        }
+        buffer.url = url;
+        try {
+            MediaPlayer standby = new MediaPlayer();
+            buffer.player = standby;
+            standby.setAudioAttributes(attributes);
+            standby.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
+            standby.setOnPreparedListener(player -> {
+                if (!ownsHeartAudio(buffer) || buffer.player != player) return;
+                try {
+                    buffer.metadata = preparedMetadata(player, url);
+                } catch (JSONException | RuntimeException failure) {
+                    heartAudioFailed(buffer);
+                    return;
+                }
+                buffer.readyAt = SystemClock.elapsedRealtime();
+                worker.removeCallbacks(buffer.timeout);
+                worker.postDelayed(buffer.timeout, HEART_BUFFER_KEEP_MS);
+            });
+            standby.setOnErrorListener((player, what, extra) -> {
+                if (ownsHeartAudio(buffer) && buffer.player == player) heartAudioFailed(buffer);
+                return true;
+            });
+            standby.setDataSource(url);
+            standby.prepareAsync();
+        } catch (Exception failure) {
+            heartAudioFailed(buffer);
+        }
+    }
+
+    private void heartAudioFailed(HeartAudioBuffer buffer) {
+        if (buffer.url.isEmpty() || buffer.attempt >= HEART_BUFFER_ATTEMPTS) {
+            clearHeartAudio();
+            return;
+        }
+        worker.removeCallbacks(buffer.timeout);
+        MediaPlayer failed = buffer.player;
+        buffer.player = null;
+        buffer.metadata = null;
+        String failedUrl = buffer.url;
+        buffer.url = "";
+        if (failed != null) failed.release();
+        resolveHeartAudio(buffer, failedUrl);
+    }
+
+    private HeartAudioBuffer takeHeartAudio(PlaybackQueue.Track track, boolean autoplay) {
+        HeartAudioBuffer buffer = heartAudio;
+        if (buffer == null) return null;
+        if (heart != buffer.session || track == null) {
+            clearHeartAudio();
+            return null;
+        }
+        if (track != buffer.track) {
+            if (!queue.isUpcoming(buffer.track)) clearHeartAudio();
+            return null;
+        }
+        if (!autoplay || buffer.player == null
+                || (buffer.metadata != null && SystemClock.elapsedRealtime() - buffer.readyAt >= HEART_BUFFER_KEEP_MS)) {
+            clearHeartAudio();
+            return null;
+        }
+        heartAudio = null;
+        worker.removeCallbacks(buffer.timeout);
+        return buffer;
+    }
+
+    private void clearHeartAudio() {
+        HeartAudioBuffer buffer = heartAudio;
+        if (buffer == null) return;
+        heartAudio = null;
+        worker.removeCallbacks(buffer.timeout);
+        if (buffer.request != null) {
+            buffer.request.cancel(true);
+            heartAudioWorker.purge();
+        }
+        if (buffer.player != null) buffer.player.release();
+    }
+
+    private final Runnable heartRetry = this::requestHeartBatch;
+
+    private void waitForHeartRetry() {
+        if (heart.failures < 2) {
+            worker.removeCallbacks(heartRetry);
+            worker.postDelayed(heartRetry, Math.max(0, heart.retryAfter - SystemClock.elapsedRealtime()));
+            emit("waiting");
+        } else {
+            wantsPlay = buffering = false;
+            emit("queue");
+            updateSession();
+            idle.run();
+        }
+    }
+
+    private void retryHeart() {
+        heart.failures = heart.unplayable = 0;
+        heart.retryAfter = 0;
+        heart.error = "";
+        worker.removeCallbacks(heartRetry);
+        playOnWorker();
+    }
+
+    private boolean waitForHeartTrack() {
+        if (heart == null) return false;
+        lastPosition = position();
+        releaseDecoder();
+        heart.awaitingTrack = true;
+        ended = !source.isEmpty();
+        buffering = true;
+        wantsPlay = true;
+        if (heart.request != null) emit("waiting");
+        else if (heart.failures >= 2 || SystemClock.elapsedRealtime() < heart.retryAfter) waitForHeartRetry();
+        else requestHeartBatch();
+        updateSession();
+        return true;
     }
 
     private void cacheFavoritesSnapshot() {
@@ -306,12 +613,27 @@ public final class PlaybackService extends Service {
     }
 
     private boolean skipOnWorker(boolean previous, boolean completion) {
+        return skipOnWorker(previous, completion, false);
+    }
+
+    private boolean skipOnWorker(boolean previous, boolean completion, boolean skipRestart) {
         if (destroyed) return false;
         if (!queue.isInitialized()) {
+            if (heart != null) return !previous && waitForHeartTrack();
             if (!completion) emit(previous ? "previoustrack" : "nexttrack");
             return false;
         }
-        PlaybackQueue.Action action = previous ? queue.previous(position()) : queue.next(completion);
+        PlaybackQueue.Action action = previous ? queue.previous(skipRestart ? 0 : position()) : queue.next(completion);
+        if (heart != null) {
+            if (action == PlaybackQueue.Action.NONE && !previous) return waitForHeartTrack();
+            if (heart.awaitingTrack && action == PlaybackQueue.Action.RESTART) {
+                heart.awaitingTrack = false;
+                commitQueueChange();
+                selectQueueTrack(true);
+                return true;
+            }
+            if (action != PlaybackQueue.Action.NONE) heart.awaitingTrack = false;
+        }
         return applyQueueAction(action, true, completion);
     }
 
@@ -328,6 +650,10 @@ public final class PlaybackService extends Service {
                 if (!wantsPlay) playOnWorker();
                 return true;
             case RESTART:
+                if (!completion) {
+                    sampleListening(false);
+                    listeningStats.select(queue.current(), false);
+                }
                 seekOnWorker(0);
                 if (completion && wantsPlay) playOnWorker();
                 return true;
@@ -361,7 +687,7 @@ public final class PlaybackService extends Service {
     }
 
     private void cacheQueueSnapshot() {
-        queueSnapshot = queue.snapshot();
+        queueSnapshot = heart == null ? queue.snapshot() : queue.currentOnlySnapshot();
         try {
             queueSnapshot.put("revision", queueRevision);
             queueSnapshot.remove("shuffleHistory");
@@ -369,9 +695,13 @@ public final class PlaybackService extends Service {
     }
 
     private void persistQueue() {
-        if (!queue.isInitialized()) return;
-        queueStore.edit().putString(QUEUE_KEY, queue.snapshot().toString()).apply();
+        if (heart != null || !queue.isInitialized()) return;
+        persistNormalQueue(queue);
         lastQueueSaveAt = SystemClock.elapsedRealtime();
+    }
+
+    private void persistNormalQueue(PlaybackQueue normalQueue) {
+        queueStore.edit().putString(QUEUE_KEY, normalQueue.snapshot().toString()).apply();
     }
 
     private void saveProgress(boolean force) {
@@ -391,7 +721,7 @@ public final class PlaybackService extends Service {
         if (track == null) return;
         String url = PlayerPage.HOME + "api/proxy?id=" + track.id;
         selectTrack(url, track.title, track.artist, track.album, track.thumbnail, track.durationMs, track.alternateIds,
-                track.preferredSourceId, track.preferredSourceVerifiedAt, selectionTicket, queue.positionMs(), autoplay);
+                track.preferredSourceId, track.preferredSourceVerifiedAt, selectionTicket, queue.positionMs(), autoplay, track);
         if (autoplay) playOnWorker();
         else idle.run();
     }
@@ -400,15 +730,18 @@ public final class PlaybackService extends Service {
                      String preferred, long verifiedAt, String request) {
         worker.post(() -> {
             if (destroyed || queue.isInitialized()) return;
-            selectTrack(url, name, performer, albumName, "", durationMs, alternates, preferred, verifiedAt, request, 0, false);
+            selectTrack(url, name, performer, albumName, "", durationMs, alternates, preferred, verifiedAt,
+                    request, 0, false, null);
             loadOnWorker();
         });
     }
 
     private void selectTrack(String url, String name, String performer, String albumName, String thumbnail,
                              long durationMs, String alternates, String preferred, long verifiedAt, String request,
-                             long positionMs, boolean autoplay) {
+                             long positionMs, boolean autoplay, PlaybackQueue.Track queueTrack) {
+        HeartAudioBuffer buffered = takeHeartAudio(queueTrack, autoplay && positionMs == 0);
         releaseDecoder();
+        if (!ticket.equals(request)) listeningStats.select(queueTrack, autoplay);
         ticket = activeTicket = request;
         source = url;
         alternateIds = alternates;
@@ -426,7 +759,17 @@ public final class PlaybackService extends Service {
         lastPosition = positionMs;
         syncCurrentFavorite();
         loadArtwork(Uri.parse(url).getQueryParameter("id"), thumbnail);
-        emit(autoplay ? "waiting" : "load");
+        if (buffered != null) {
+            decoder = buffered.player;
+            playbackUrl = buffered.url;
+            sourceAttempt = buffered.attempt;
+            prepared = buffered.metadata != null;
+            attachDecoderListeners(decoder);
+            if (prepared) {
+                attribution = buffered.metadata.optJSONObject("attribution");
+                emitDecoderReady();
+            } else emit("waiting");
+        } else emit(autoplay ? "waiting" : "load");
         if (!destroyed) updateSession();
     }
 
@@ -442,6 +785,7 @@ public final class PlaybackService extends Service {
     public void networkChanged(Runnable done) {
         worker.post(() -> {
             if (destroyed) return;
+            clearHeartAudio();
             clearArtwork();
             artworkCache.evictAll();
             if (queue.hasCurrent()) {
@@ -456,17 +800,8 @@ public final class PlaybackService extends Service {
     }
 
     private void clearOnWorker(String event) {
-        releaseDecoder();
-        clearArtwork();
-        wantsPlay = ended = buffering = resumeOnGain = false;
-        pendingSeek = -1;
-        source = title = artist = album = playbackUrl = alternateIds = preferredSourceId = "";
-        playbackError = "";
-        currentFavorite = false;
-        preferredSourceVerifiedAt = 0;
-        recordingDurationMs = 0;
-        failedWhilePaused = false;
-        lastPosition = 0;
+        clearHeartAudio();
+        resetCurrent();
         releaseFocus();
         if (foreground) {
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -479,6 +814,21 @@ public final class PlaybackService extends Service {
         emit(event);
     }
 
+    private void resetCurrent() {
+        releaseDecoder();
+        listeningStats.select(null, false);
+        clearArtwork();
+        wantsPlay = ended = buffering = resumeOnGain = false;
+        pendingSeek = -1;
+        source = title = artist = album = playbackUrl = alternateIds = preferredSourceId = "";
+        playbackError = "";
+        currentFavorite = false;
+        preferredSourceVerifiedAt = 0;
+        recordingDurationMs = 0;
+        failedWhilePaused = false;
+        lastPosition = 0;
+    }
+
     private void loadOnWorker() {
         releaseDecoder();
         sourceAttempt = 1;
@@ -486,7 +836,7 @@ public final class PlaybackService extends Service {
         try {
             prepareSource(PhoneMusic.playbackUrl(this, source, title, artist, album, recordingDurationMs, alternateIds,
                     preferredSourceId, preferredSourceVerifiedAt));
-        } catch (RuntimeException error) { fail("可用音源均未能播放同版本录音"); }
+        } catch (RuntimeException error) { failRecording(); }
     }
 
     static boolean durationMismatch(long expected, long actual) {
@@ -500,80 +850,7 @@ public final class PlaybackService extends Service {
         try {
             created.setAudioAttributes(attributes);
             created.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
-            created.setOnPreparedListener(p -> {
-                if (!ownsDecoder(p)) return;
-                try {
-                    JSONObject metadata = PhoneMusic.playbackMetadata(playbackUrl);
-                    long expectedDuration = metadata.optLong("expectedDurationMs");
-                    if (durationMismatch(expectedDuration, p.getDuration())) {
-                        sourceFailed();
-                        return;
-                    }
-                    attribution = metadata.optJSONObject("attribution");
-                } catch (JSONException | RuntimeException error) {
-                    sourceFailed();
-                    return;
-                }
-                worker.removeCallbacks(sourceTimedOut);
-                prepared = true;
-                if (pendingSeek >= 0) {
-                    if (duration() > 0) seekOnWorker(pendingSeek);
-                    else {
-                        pendingSeek = -1;
-                        lastPosition = position();
-                        saveProgress(true);
-                    }
-                }
-                if (!ownsDecoder(p)) return;
-                emit("loadedmetadata");
-                emit("durationchange");
-                emit("canplay");
-                if (wantsPlay) playOnWorker();
-                else updateSession();
-            });
-            created.setOnSeekCompleteListener(p -> {
-                if (!ownsDecoder(p) || decoderSeek < 0) return;
-                long finishedSeek = decoderSeek;
-                decoderSeek = -1;
-                if (pendingSeek >= 0 && pendingSeek != finishedSeek) {
-                    seekDecoder();
-                    return;
-                }
-                pendingSeek = -1;
-                lastPosition = position();
-                saveProgress(true);
-                emit("seeked");
-                updateSession();
-            });
-            created.setOnInfoListener((p, what, extra) -> {
-                if (ownsDecoder(p) && (what == MediaPlayer.MEDIA_INFO_BUFFERING_START
-                        || what == MediaPlayer.MEDIA_INFO_BUFFERING_END)) {
-                    buffering = what == MediaPlayer.MEDIA_INFO_BUFFERING_START;
-                    worker.removeCallbacks(sourceTimedOut);
-                    if (buffering && wantsPlay) watchSource();
-                    emit(buffering ? "waiting" : "canplay");
-                    updateSession();
-                }
-                return false;
-            });
-            created.setOnCompletionListener(p -> {
-                if (!ownsDecoder(p)) return;
-                ended = true;
-                worker.removeCallbacks(tick);
-                worker.removeCallbacks(sourceTimedOut);
-                if (skipOnWorker(false, true)) return;
-                wantsPlay = false;
-                pendingSeek = lastPosition = 0;
-                saveProgress(true);
-                emit("ended");
-                updateSession();
-                if (queue.isInitialized()) idle.run();
-                else worker.postDelayed(idle, 2000);
-            });
-            created.setOnErrorListener((p, what, extra) -> {
-                if (ownsDecoder(p)) sourceFailed();
-                return true;
-            });
+            attachDecoderListeners(created);
             emit(wantsPlay ? "waiting" : "load");
             created.setDataSource(playbackUrl);
             created.prepareAsync();
@@ -581,6 +858,100 @@ public final class PlaybackService extends Service {
             updateSession();
             worker.postDelayed(idle, 2000);
         } catch (Exception error) { sourceFailed(); }
+    }
+
+    private void emitDecoderReady() {
+        emit("loadedmetadata");
+        emit("durationchange");
+        emit("canplay");
+    }
+
+    private JSONObject preparedMetadata(MediaPlayer player, String url) throws JSONException {
+        JSONObject metadata = PhoneMusic.playbackMetadata(url);
+        if (durationMismatch(metadata.optLong("expectedDurationMs"), player.getDuration())) {
+            throw new IllegalStateException("Recording duration mismatch");
+        }
+        return metadata;
+    }
+
+    private void attachDecoderListeners(MediaPlayer created) {
+        created.setOnPreparedListener(p -> {
+            if (!ownsDecoder(p)) return;
+            try {
+                attribution = preparedMetadata(p, playbackUrl).optJSONObject("attribution");
+            } catch (JSONException | RuntimeException error) {
+                sourceFailed();
+                return;
+            }
+            worker.removeCallbacks(sourceTimedOut);
+            prepared = true;
+            if (pendingSeek >= 0) {
+                if (duration() > 0) seekOnWorker(pendingSeek);
+                else {
+                    pendingSeek = -1;
+                    lastPosition = position();
+                    saveProgress(true);
+                }
+            }
+            if (!ownsDecoder(p)) return;
+            emitDecoderReady();
+            if (wantsPlay) playOnWorker();
+            else updateSession();
+        });
+        created.setOnSeekCompleteListener(p -> {
+            if (!ownsDecoder(p) || decoderSeek < 0) return;
+            long finishedSeek = decoderSeek;
+            decoderSeek = -1;
+            if (pendingSeek >= 0 && pendingSeek != finishedSeek) {
+                seekDecoder();
+                return;
+            }
+            pendingSeek = -1;
+            lastPosition = position();
+            saveProgress(true);
+            emit("seeked");
+            updateSession();
+        });
+        created.setOnInfoListener((p, what, extra) -> {
+            if (ownsDecoder(p) && (what == MediaPlayer.MEDIA_INFO_BUFFERING_START
+                    || what == MediaPlayer.MEDIA_INFO_BUFFERING_END)) {
+                sampleListening(false);
+                listeningStats.discontinuity();
+                buffering = what == MediaPlayer.MEDIA_INFO_BUFFERING_START;
+                worker.removeCallbacks(sourceTimedOut);
+                if (buffering && wantsPlay) watchSource();
+                emit(buffering ? "waiting" : "canplay");
+                updateSession();
+            }
+            return false;
+        });
+        created.setOnCompletionListener(p -> {
+            if (!ownsDecoder(p)) return;
+            sampleListening(true);
+            listeningStats.complete();
+            if (heart != null) heart.unplayable = 0;
+            ended = true;
+            worker.removeCallbacks(tick);
+            worker.removeCallbacks(sourceTimedOut);
+            if (heart != null && !wantsPlay) {
+                heart.awaitingTrack = true;
+                emit("ended");
+                updateSession();
+                return;
+            }
+            if (skipOnWorker(false, true)) return;
+            wantsPlay = false;
+            pendingSeek = lastPosition = 0;
+            saveProgress(true);
+            emit("ended");
+            updateSession();
+            if (queue.isInitialized()) idle.run();
+            else worker.postDelayed(idle, 2000);
+        });
+        created.setOnErrorListener((p, what, extra) -> {
+            if (ownsDecoder(p)) sourceFailed();
+            return true;
+        });
     }
 
     private boolean ownsDecoder(MediaPlayer player) {
@@ -617,11 +988,31 @@ public final class PlaybackService extends Service {
             prepareSource(next);
             return;
         }
+        failRecording();
+    }
+
+    private void failRecording() {
+        listeningStats.failure();
+        if (heart != null && wantsPlay && ++heart.unplayable < 5 && skipOnWorker(false, false)) return;
         fail("可用音源均未能播放同版本录音");
     }
 
     private void playOnWorker() {
-        if (destroyed || source.isEmpty() || !ticket.equals(activeTicket)) return;
+        if (destroyed || !ticket.equals(activeTicket)) return;
+        if (heart != null && heart.awaitingTrack) {
+            if (queue.hasCurrent() && queue.remaining() > 0) {
+                heart.awaitingTrack = false;
+                applyQueueAction(queue.next(false), true, false);
+            } else {
+                if (heart.failures >= 2) {
+                    heart.failures = 0;
+                    heart.retryAfter = 0;
+                }
+                waitForHeartTrack();
+            }
+            return;
+        }
+        if (source.isEmpty()) return;
         try {
             worker.removeCallbacks(idle);
             wantsPlay = true;
@@ -678,12 +1069,16 @@ public final class PlaybackService extends Service {
     }
 
     private void pauseOnWorker(boolean transientLoss) {
-        if (destroyed || source.isEmpty()) return;
+        if (destroyed || (source.isEmpty() && heart == null)) return;
+        sampleListening(false);
+        listeningStats.discontinuity();
+        listeningStats.flush();
         resumeOnGain = transientLoss && wantsPlay;
         wantsPlay = false;
         if (decoderPlaying()) decoder.pause();
         worker.removeCallbacks(tick);
         worker.removeCallbacks(sourceTimedOut);
+        worker.removeCallbacks(heartRetry);
         saveProgress(true);
         emit("pause");
         updateSession();
@@ -694,6 +1089,8 @@ public final class PlaybackService extends Service {
         if (destroyed || source.isEmpty()) return;
         long durationMs = duration();
         if (prepared && durationMs <= 0 && millis > 0) return;
+        sampleListening(false);
+        listeningStats.discontinuity();
         ended = false;
         lastProgressAt = SystemClock.elapsedRealtime();
         pendingSeek = Math.max(0, Math.min(millis, durationMs > 0 ? durationMs : 86_400_000L));
@@ -733,6 +1130,7 @@ public final class PlaybackService extends Service {
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (!wantsPlay || !prepared || destroyed) return;
+            sampleListening(false);
             long now = SystemClock.elapsedRealtime();
             long current = position();
             if (current != lastPosition) lastProgressAt = now;
@@ -741,6 +1139,7 @@ public final class PlaybackService extends Service {
                 return;
             }
             lastPosition = current;
+            if (heart != null && heart.failures < 2 && heart.nearingBatchEnd()) requestHeartBatch();
             saveProgress(false);
             emit("timeupdate");
             worker.postDelayed(this, 500);
@@ -786,6 +1185,13 @@ public final class PlaybackService extends Service {
         catch (IllegalStateException ignored) { return false; }
     }
 
+    private void sampleListening(boolean completing) {
+        boolean audible = prepared && wantsPlay && !buffering && pendingSeek < 0 && decoderSeek < 0
+                && (completing || decoderPlaying());
+        listeningStats.sample(SystemClock.elapsedRealtime(), audible ? position() : 0,
+                audible ? duration() : 0, audible);
+    }
+
     private void emit(String event) {
         final String eventTicket = ticket;
         JSONObject state = new JSONObject();
@@ -796,6 +1202,10 @@ public final class PlaybackService extends Service {
                 .put("paused", !wantsPlay).put("readyState", prepared ? (buffering ? 2 : 4) : 0)
                 .put("ended", ended).put("message", playbackError).put("sourceAttempt", sourceAttempt)
                 .put("attribution", attribution);
+            boolean heartLoading = heart != null && heart.awaitingTrack
+                    && (heart.request != null || (wantsPlay && heart.failures < 2));
+            state.put("heartMode", heart != null).put("heartLoading", heartLoading)
+                    .put("heartError", heart != null && heart.awaitingTrack && !heartLoading ? heart.error : "");
             if (queueSnapshot != null) {
                 JSONObject snapshot = new JSONObject(queueSnapshot, QUEUE_SNAPSHOT_KEYS);
                 snapshot.put("position", queue.hasCurrent() ? seconds : 0);
@@ -855,6 +1265,7 @@ public final class PlaybackService extends Service {
             session.setActive(false);
             session.setMetadata(null);
             session.setPlaybackState(null);
+            if (showNotification && heart != null) notifications.notify(NOTICE, notification());
             return;
         }
         MediaMetadata.Builder metadata = new MediaMetadata.Builder()
@@ -904,7 +1315,8 @@ public final class PlaybackService extends Service {
     private int favoriteIcon() { return currentFavorite ? R.drawable.ic_favorite_filled : R.drawable.ic_favorite_outline; }
     private Notification notification() {
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_media_play).setContentTitle(title).setContentText(artist)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(source.isEmpty() && heart != null ? "心动模式" : title).setContentText(artist)
             .setContentIntent(openPlayer)
             .setVisibility(Notification.VISIBILITY_PUBLIC).setOnlyAlertOnce(true).setOngoing(wantsPlay)
             .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
@@ -928,6 +1340,7 @@ public final class PlaybackService extends Service {
 
     private void fail(String message) {
         releaseDecoder();
+        listeningStats.failure();
         playbackError = message.isEmpty() ? "播放失败，请重试" : message;
         wantsPlay = ended = buffering = resumeOnGain = false;
         if (pendingSeek < 0) pendingSeek = lastPosition;
@@ -937,6 +1350,9 @@ public final class PlaybackService extends Service {
         idle.run();
     }
     private void releaseDecoder() {
+        sampleListening(false);
+        listeningStats.discontinuity();
+        listeningStats.flush();
         worker.removeCallbacks(tick);
         worker.removeCallbacks(idle);
         worker.removeCallbacks(sourceTimedOut);
@@ -950,8 +1366,11 @@ public final class PlaybackService extends Service {
         listener = null;
         unregisterReceiver(noisy);
         artworkWorker.shutdownNow();
+        recommendationWorker.shutdownNow();
+        heartAudioWorker.shutdownNow();
         worker.removeCallbacksAndMessages(null);
         worker.post(() -> {
+            clearHeartAudio();
             saveProgress(true);
             clearArtwork();
             artworkCache.evictAll();
