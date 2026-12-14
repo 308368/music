@@ -9,10 +9,12 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
+from playback_budget import deadline, within_budget
 
 
 class _Track:
     def __init__(self, resolve, session, open_stream, next_url=None):
+        self.deadline = deadline.get()
         self.resolve = resolve
         self.session = session
         self.open_stream = open_stream
@@ -87,6 +89,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(416)
             return
         started = False
+        token = deadline.set(track.deadline)
         try:
             stream = track.source()
             headers = dict(stream["headers"], **{"Accept-Encoding": "identity"})
@@ -116,6 +119,8 @@ class _Handler(BaseHTTPRequestHandler):
         except (requests.RequestException, RuntimeError, OSError):
             if not started:
                 self.send_error(502)
+        finally:
+            deadline.reset(token)
 
 
 _lock = threading.Lock()
@@ -134,6 +139,8 @@ def playback_metadata(path):
     # Inspect the cached response without starting a new lookup.
     with _lock:
         track = _tracks.get(path)
+        if track is not None:
+            track.deadline = None  # Subsequent Range requests use normal buffering timeouts.
         stream = track.stream if track and track.stream is not None else {}
         metadata = {key: stream[key] for key in ("attribution", "expectedDurationMs") if key in stream}
     return json.dumps(metadata, ensure_ascii=False)
@@ -146,6 +153,10 @@ def next_playback_url(path):
         return ""
     # Registration is local. Resolution happens only when the new decoder reads its URL.
     return track.next_url()
+
+
+def timed_next_playback_url(remaining_ms, path):
+    return within_budget(remaining_ms, next_playback_url, path)
 
 
 def _open_stream(session, url, headers):

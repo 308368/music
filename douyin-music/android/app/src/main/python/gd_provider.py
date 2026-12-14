@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import requests
+from playback_budget import BudgetSession
 
 from music_provider import Lyrics, SearchResult, Track
 
@@ -129,7 +130,7 @@ _memory = OrderedDict()
 _metadata_lock = threading.Lock()
 
 
-class _Session(requests.Session):
+class _Session(BudgetSession):
     def get_redirect_target(self, response):
         return None
 

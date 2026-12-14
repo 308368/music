@@ -107,6 +107,16 @@ public final class PlaybackService extends Service {
     private long lastPosition;
     private long lastProgressAt;
     private long recordingDurationMs;
+    private static final long STARTUP_MS = 9000;
+    private final ThreadPoolExecutor resolver = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(1), task -> new Thread(task, "music-source"));
+    private FutureTask<Void> resolving;
+    private final StartupBudget startup = new StartupBudget(SystemClock::elapsedRealtime, STARTUP_MS);
+    private boolean continuous, opening;
+    private int consecutiveFailures;
+    private final Runnable startupTimeout = () -> {
+        if (startup.active()) failRecording();
+    };
     private int sourceAttempt;
     private String alternateIds = "";
     private String preferredSourceId = "";
@@ -249,6 +259,11 @@ public final class PlaybackService extends Service {
                 case "clearQueue": case "removeQueueItem": case "moveQueueItem": case "cycleMode":
                     return;
             }
+        }
+        if ("playQueue".equals(command) || "playIndex".equals(command) || "playSong".equals(command)
+                || "next".equals(command) || "prev".equals(command) || "retry".equals(command)) {
+            continuous = false;
+            consecutiveFailures = 0;
         }
         switch (command) {
             case "startHeart":
@@ -472,32 +487,39 @@ public final class PlaybackService extends Service {
             return;
         }
         buffer.url = url;
-        try {
-            MediaPlayer standby = new MediaPlayer();
+        MediaPlayer standby = new MediaPlayer();
+        openDecoder(standby, url, heartAudioWorker, () -> ownsHeartAudio(buffer) && url.equals(buffer.url), () -> {
             buffer.player = standby;
-            standby.setAudioAttributes(attributes);
-            standby.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
             standby.setOnPreparedListener(player -> {
                 if (!ownsHeartAudio(buffer) || buffer.player != player) return;
-                try {
-                    buffer.metadata = preparedMetadata(player, url);
-                } catch (JSONException | RuntimeException failure) {
-                    heartAudioFailed(buffer);
-                    return;
-                }
-                buffer.readyAt = SystemClock.elapsedRealtime();
-                worker.removeCallbacks(buffer.timeout);
-                worker.postDelayed(buffer.timeout, HEART_BUFFER_KEEP_MS);
+                buffer.request = new FutureTask<>(() -> {
+                    JSONObject metadata = null;
+                    try { metadata = PhoneMusic.playbackMetadata(url); }
+                    catch (JSONException | RuntimeException unavailable) { /* handled below */ }
+                    JSONObject result = metadata;
+                    worker.post(() -> {
+                        if (!ownsHeartAudio(buffer) || buffer.player != player) return;
+                        buffer.request = null;
+                        if (result == null || durationMismatch(result.optLong("expectedDurationMs"), player.getDuration())) {
+                            heartAudioFailed(buffer);
+                            return;
+                        }
+                        buffer.metadata = result;
+                        buffer.readyAt = SystemClock.elapsedRealtime();
+                        worker.removeCallbacks(buffer.timeout);
+                        worker.postDelayed(buffer.timeout, HEART_BUFFER_KEEP_MS);
+                    });
+                    return null;
+                });
+                try { heartAudioWorker.execute(buffer.request); }
+                catch (RejectedExecutionException busy) { clearHeartAudio(); }
             });
             standby.setOnErrorListener((player, what, extra) -> {
                 if (ownsHeartAudio(buffer) && buffer.player == player) heartAudioFailed(buffer);
                 return true;
             });
-            standby.setDataSource(url);
             standby.prepareAsync();
-        } catch (Exception failure) {
-            heartAudioFailed(buffer);
-        }
+        }, () -> heartAudioFailed(buffer));
     }
 
     private void heartAudioFailed(HeartAudioBuffer buffer) {
@@ -526,7 +548,7 @@ public final class PlaybackService extends Service {
             if (!queue.isUpcoming(buffer.track)) clearHeartAudio();
             return null;
         }
-        if (!autoplay || buffer.player == null
+        if (!autoplay || buffer.metadata == null || buffer.player == null
                 || (buffer.metadata != null && SystemClock.elapsedRealtime() - buffer.readyAt >= HEART_BUFFER_KEEP_MS)) {
             clearHeartAudio();
             return null;
@@ -574,6 +596,7 @@ public final class PlaybackService extends Service {
     private boolean waitForHeartTrack() {
         if (heart == null) return false;
         lastPosition = position();
+        cancelStartup();
         releaseDecoder();
         heart.awaitingTrack = true;
         ended = !source.isEmpty();
@@ -634,6 +657,7 @@ public final class PlaybackService extends Service {
             }
             if (action != PlaybackQueue.Action.NONE) heart.awaitingTrack = false;
         }
+        continuous = completion || (continuous && consecutiveFailures > 0);
         return applyQueueAction(action, true, completion);
     }
 
@@ -739,6 +763,8 @@ public final class PlaybackService extends Service {
     private void selectTrack(String url, String name, String performer, String albumName, String thumbnail,
                              long durationMs, String alternates, String preferred, long verifiedAt, String request,
                              long positionMs, boolean autoplay, PlaybackQueue.Track queueTrack) {
+        cancelStartup();
+        if (autoplay) beginStartup();
         HeartAudioBuffer buffered = takeHeartAudio(queueTrack, autoplay && positionMs == 0);
         releaseDecoder();
         if (!ticket.equals(request)) listeningStats.select(queueTrack, autoplay);
@@ -815,6 +841,7 @@ public final class PlaybackService extends Service {
     }
 
     private void resetCurrent() {
+        cancelStartup();
         releaseDecoder();
         listeningStats.select(null, false);
         clearArtwork();
@@ -833,10 +860,54 @@ public final class PlaybackService extends Service {
         releaseDecoder();
         sourceAttempt = 1;
         failedWhilePaused = false;
-        try {
-            prepareSource(PhoneMusic.playbackUrl(this, source, title, artist, album, recordingDurationMs, alternateIds,
-                    preferredSourceId, preferredSourceVerifiedAt));
-        } catch (RuntimeException error) { failRecording(); }
+        beginStartup();
+        if (wantsPlay) emit("waiting");
+        String selected = source, name = title, performer = artist, record = album;
+        String alternatives = alternateIds, preferred = preferredSourceId;
+        long length = recordingDurationMs, verified = preferredSourceVerifiedAt, endMs = startup.deadlineMs();
+        resolve(() -> PhoneMusic.playbackUrl(this, selected, name, performer, record, length,
+                alternatives, preferred, verified, endMs), this::prepareSource);
+    }
+
+    private void beginStartup() {
+        if (startup.active()) return;
+        startup.begin();
+        worker.postDelayed(startupTimeout, startup.remaining());
+    }
+
+    private void cancelStartup() {
+        startup.cancel();
+        opening = false;
+        worker.removeCallbacks(startupTimeout);
+        worker.removeCallbacks(sourceTimedOut);
+        if (resolving != null) {
+            resolving.cancel(true);
+            resolver.remove(resolving);
+            resolving = null;
+        }
+    }
+
+    private boolean expired() {
+        if (!startup.expired()) return false;
+        failRecording();
+        return true;
+    }
+
+    private <T> void resolve(java.util.concurrent.Callable<T> query, java.util.function.Consumer<T> accept) {
+        long owner = startup.nextRequest();
+        resolving = new FutureTask<>(() -> {
+            T value = null;
+            try { value = query.call(); } catch (Exception unavailable) { /* handled on playback thread */ }
+            T result = value;
+            worker.post(() -> {
+                if (destroyed || !startup.owns(owner)) return;
+                resolving = null;
+                if (!expired()) accept.accept(result);
+            });
+            return null;
+        });
+        try { resolver.execute(resolving); }
+        catch (RejectedExecutionException busy) { resolving = null; failRecording(); }
     }
 
     static boolean durationMismatch(long expected, long actual) {
@@ -844,20 +915,48 @@ public final class PlaybackService extends Service {
     }
 
     private void prepareSource(String nextUrl) {
+        if (nextUrl == null || nextUrl.isEmpty()) { failRecording(); return; }
         playbackUrl = nextUrl;
         MediaPlayer created = new MediaPlayer();
-        decoder = created;
-        try {
-            created.setAudioAttributes(attributes);
-            created.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
+        long owner = startup.request();
+        opening = true;
+        watchSource();
+        emit(wantsPlay ? "waiting" : "load");
+        openDecoder(created, nextUrl, resolver, () -> startup.owns(owner) && !expired(), () -> {
+            opening = false;
+            decoder = created;
             attachDecoderListeners(created);
-            emit(wantsPlay ? "waiting" : "load");
-            created.setDataSource(playbackUrl);
             created.prepareAsync();
-            if (wantsPlay) watchSource();
             updateSession();
-            worker.postDelayed(idle, 2000);
-        } catch (Exception error) { sourceFailed(); }
+        }, this::sourceFailed);
+    }
+
+    // Construct on the playback looper for listener affinity. The opener owns
+    // the instance until setDataSource returns, including after cancellation.
+    private void openDecoder(MediaPlayer player, String url, ThreadPoolExecutor pool,
+                             java.util.function.BooleanSupplier current, Runnable ready, Runnable failed) {
+        try {
+            pool.execute(() -> {
+                boolean opened = false;
+                try {
+                    if (!destroyed) {
+                        player.setAudioAttributes(attributes);
+                        player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
+                        player.setDataSource(url);
+                        opened = true;
+                    }
+                } catch (Exception unavailable) { /* report on the playback looper */ }
+                boolean success = opened;
+                if (destroyed || !worker.post(() -> {
+                    if (destroyed || !current.getAsBoolean()) { player.release(); return; }
+                    if (!success) { player.release(); failed.run(); return; }
+                    try { ready.run(); } catch (RuntimeException failure) { failed.run(); }
+                })) player.release();
+            });
+        } catch (RejectedExecutionException busy) {
+            player.release();
+            failed.run();
+        }
     }
 
     private void emitDecoderReady() {
@@ -866,37 +965,32 @@ public final class PlaybackService extends Service {
         emit("canplay");
     }
 
-    private JSONObject preparedMetadata(MediaPlayer player, String url) throws JSONException {
-        JSONObject metadata = PhoneMusic.playbackMetadata(url);
-        if (durationMismatch(metadata.optLong("expectedDurationMs"), player.getDuration())) {
-            throw new IllegalStateException("Recording duration mismatch");
-        }
-        return metadata;
-    }
-
     private void attachDecoderListeners(MediaPlayer created) {
         created.setOnPreparedListener(p -> {
             if (!ownsDecoder(p)) return;
-            try {
-                attribution = preparedMetadata(p, playbackUrl).optJSONObject("attribution");
-            } catch (JSONException | RuntimeException error) {
-                sourceFailed();
-                return;
-            }
-            worker.removeCallbacks(sourceTimedOut);
-            prepared = true;
-            if (pendingSeek >= 0) {
-                if (duration() > 0) seekOnWorker(pendingSeek);
-                else {
-                    pendingSeek = -1;
-                    lastPosition = position();
-                    saveProgress(true);
+            final String currentUrl = playbackUrl;
+            resolve(() -> PhoneMusic.playbackMetadata(currentUrl), metadata -> {
+                if (!ownsDecoder(p)) return;
+                if (metadata == null || durationMismatch(metadata.optLong("expectedDurationMs"), p.getDuration())) {
+                    sourceFailed();
+                    return;
                 }
-            }
-            if (!ownsDecoder(p)) return;
-            emitDecoderReady();
-            if (wantsPlay) playOnWorker();
-            else updateSession();
+                attribution = metadata.optJSONObject("attribution");
+                worker.removeCallbacks(sourceTimedOut);
+                prepared = true;
+                if (pendingSeek >= 0) {
+                    if (duration() > 0) seekOnWorker(pendingSeek);
+                    else {
+                        pendingSeek = -1;
+                        lastPosition = position();
+                        saveProgress(true);
+                    }
+                }
+                if (!ownsDecoder(p)) return;
+                emitDecoderReady();
+                if (wantsPlay) playOnWorker();
+                else { cancelStartup(); updateSession(); }
+            });
         });
         created.setOnSeekCompleteListener(p -> {
             if (!ownsDecoder(p) || decoderSeek < 0) return;
@@ -962,7 +1056,10 @@ public final class PlaybackService extends Service {
 
     private void watchSource() {
         worker.removeCallbacks(sourceTimedOut);
-        worker.postDelayed(sourceTimedOut, SOURCE_TIMEOUT_MS);
+        if (!startup.active()) worker.postDelayed(sourceTimedOut, SOURCE_TIMEOUT_MS);
+        else if (sourceAttempt == 1 && !playbackUrl.isEmpty()) {
+            worker.postDelayed(sourceTimedOut, Math.max(1, startup.remaining() / 2));
+        }
     }
 
     private void sourceFailed() {
@@ -976,25 +1073,23 @@ public final class PlaybackService extends Service {
             updateSession();
             return;
         }
-        String next;
-        try {
-            next = PhoneMusic.nextPlaybackUrl(playbackUrl);
-        } catch (RuntimeException error) {
-            next = "";
-        }
-        if (!ticket.equals(activeTicket)) return;
-        if (!next.isEmpty()) {
-            sourceAttempt++;
-            prepareSource(next);
-            return;
-        }
-        failRecording();
+        if (expired()) return;
+        beginStartup();
+        opening = false;
+        String previous = playbackUrl;
+        sourceAttempt++;
+        emit("waiting");
+        long endMs = startup.deadlineMs();
+        resolve(() -> PhoneMusic.nextPlaybackUrl(previous, endMs), this::prepareSource);
     }
 
     private void failRecording() {
-        listeningStats.failure();
-        if (heart != null && wantsPlay && ++heart.unplayable < 5 && skipOnWorker(false, false)) return;
-        fail("可用音源均未能播放同版本录音");
+        cancelStartup();
+        boolean skipHeart = heart != null && wantsPlay && ++heart.unplayable < 5;
+        if (skipHeart && skipOnWorker(false, false)) { emit("skippedfailed"); return; }
+        if (heart == null && continuous && wantsPlay && ++consecutiveFailures < 3
+                && queue.remaining() > 0 && skipOnWorker(false, false)) { emit("skippedfailed"); return; }
+        fail("暂时无法播放这首歌");
     }
 
     private void playOnWorker() {
@@ -1016,6 +1111,7 @@ public final class PlaybackService extends Service {
         try {
             worker.removeCallbacks(idle);
             wantsPlay = true;
+            if (!playbackError.isEmpty()) { continuous = false; consecutiveFailures = 0; }
             if (ended) {
                 seekOnWorker(0);
                 if (!wantsPlay) return;
@@ -1040,8 +1136,9 @@ public final class PlaybackService extends Service {
                 sourceFailed();
                 return;
             }
+            if (expired()) return;
             if (decoder == null) {
-                loadOnWorker();
+                if (resolving == null && !opening) loadOnWorker();
                 return;
             }
             if (prepared) {
@@ -1049,6 +1146,8 @@ public final class PlaybackService extends Service {
                     float volume = ducked ? .2f : 1f;
                     decoder.setVolume(volume, volume);
                     decoder.start();
+                    cancelStartup();
+                    consecutiveFailures = 0;
                 } catch (IllegalStateException mediaFailure) {
                     sourceFailed();
                     return;
@@ -1075,6 +1174,11 @@ public final class PlaybackService extends Service {
         listeningStats.flush();
         resumeOnGain = transientLoss && wantsPlay;
         wantsPlay = false;
+        if (startup.active()) {
+            cancelStartup();
+            if (!prepared) releaseDecoder();
+        }
+        buffering = false;
         if (decoderPlaying()) decoder.pause();
         worker.removeCallbacks(tick);
         worker.removeCallbacks(sourceTimedOut);
@@ -1200,6 +1304,10 @@ public final class PlaybackService extends Service {
             state.put("ticket", eventTicket).put("src", source).put("currentTime", seconds)
                 .put("duration", duration() / 1000.0)
                 .put("paused", !wantsPlay).put("readyState", prepared ? (buffering ? 2 : 4) : 0)
+                .put("canNext", heart != null || queue.hasNextTrack())
+                .put("phase", !playbackError.isEmpty() ? "failed" : !wantsPlay ? "paused"
+                        : startup.active() ? (sourceAttempt > 1 ? "switching" : "connecting")
+                        : buffering ? "buffering" : "playing")
                 .put("ended", ended).put("message", playbackError).put("sourceAttempt", sourceAttempt)
                 .put("attribution", attribution);
             boolean heartLoading = heart != null && heart.awaitingTrack
@@ -1339,6 +1447,7 @@ public final class PlaybackService extends Service {
     }
 
     private void fail(String message) {
+        cancelStartup();
         releaseDecoder();
         listeningStats.failure();
         playbackError = message.isEmpty() ? "播放失败，请重试" : message;
@@ -1365,10 +1474,12 @@ public final class PlaybackService extends Service {
         destroyed = true;
         listener = null;
         unregisterReceiver(noisy);
+        resolver.shutdown();
         artworkWorker.shutdownNow();
         recommendationWorker.shutdownNow();
-        heartAudioWorker.shutdownNow();
-        worker.removeCallbacksAndMessages(null);
+        heartAudioWorker.shutdown();
+        worker.removeCallbacks(heartRetry);
+        worker.removeCallbacks(startupTimeout);
         worker.post(() -> {
             clearHeartAudio();
             saveProgress(true);

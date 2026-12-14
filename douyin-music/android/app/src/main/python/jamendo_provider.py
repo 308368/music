@@ -10,6 +10,7 @@ from collections import OrderedDict
 from urllib.parse import urljoin, urlsplit
 
 import requests
+from playback_budget import BudgetSession
 
 from music_provider import Lyrics, SearchResult, Track
 
@@ -50,7 +51,7 @@ class JamendoError(RuntimeError):
         self.status = status
 
 
-class _Session(requests.Session):
+class _Session(BudgetSession):
     def get_redirect_target(self, response):
         # The provider validates media redirects before any request is sent.
         return None

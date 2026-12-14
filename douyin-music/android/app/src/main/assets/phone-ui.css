@@ -257,3 +257,5 @@ main {
   .play-all:not(:disabled):active { transform: none; }
   .playlist-refresh.is-busy .icon { animation: none; }
 }
+
+#npNext[hidden], #pNext[hidden] { display: none; }

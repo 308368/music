@@ -14,6 +14,7 @@ from hashlib import sha256
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
+from playback_budget import BudgetSession
 
 from gd_provider import GD_TRACK_ID, GD_UPSTREAMS, GDError, GDProvider, recording_name
 from jamendo_provider import JAMENDO_TRACK_ID, JamendoError, JamendoProvider
@@ -52,7 +53,7 @@ def _track_number(track_id):
 
 
 def _session(proxy):
-    session = requests.Session()
+    session = BudgetSession()
     session.trust_env = False
     session.headers["User-Agent"] = "DouyinMusicAndroid/2.2"
     if proxy:
@@ -987,3 +988,8 @@ def playback_url(track_id, proxy_url="", title="", artist="", jamendo_client_id=
     if not url:
         raise RuntimeError("可用音源均未能播放同版本录音")
     return url
+
+
+def timed_playback_url(remaining_ms, *args):
+    from playback_budget import within_budget
+    return within_budget(remaining_ms, playback_url, *args)

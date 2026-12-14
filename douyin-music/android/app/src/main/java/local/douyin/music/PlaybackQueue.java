@@ -131,6 +131,10 @@ final class PlaybackQueue {
 
     long positionMs() { return positionMs; }
 
+    boolean hasNextTrack() {
+        return remaining() > 0 || (tracks.size() > 1 && (mode == Mode.REPEAT_ALL || mode == Mode.SHUFFLE));
+    }
+
     int remaining() { return tracks.size() - index - 1; }
 
     boolean isUpcoming(Track track) { return hasCurrent() && tracks.indexOf(track) > index; }

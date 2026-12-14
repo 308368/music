@@ -1,3 +1,11 @@
+function playbackPhaseLabel() {
+    const state = Player.audio.state;
+    if (state?.phase === "connecting") return "\u6b63\u5728\u8fde\u63a5\u97f3\u6e90\u2026";
+    if (state?.phase === "switching") return "\u6b63\u5728\u5207\u6362\u97f3\u6e90\u2026";
+    if (state?.phase === "buffering") return "\u6b63\u5728\u7f13\u51b2\u2026";
+    return "";
+}
+
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = (value) => String(value || "").replace(/[<>&"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]));
@@ -590,7 +598,7 @@ function bindPlayerBar(searchByTitle) {
       return;
     }
     bar.classList.add("show"); const cover = $("#pCover"); cover.style.backgroundImage = coverUrl(song.thumbnail); cover.classList.toggle("has-src", Boolean(song.thumbnail));
-    $("#pTitle").textContent = song._title || song.title || "未知歌曲"; $("#pSub").textContent = Player.error || song.channel || "";
+    $("#pTitle").textContent = song._title || song.title || "未知歌曲"; $("#pSub").textContent = Player.error || playbackPhaseLabel() || song.channel || "";
     $("#miniOpen").setAttribute("aria-label", `打开 ${song._title || song.title || "当前歌曲"} 的播放详情`);
     play.innerHTML = icon(Player.waiting ? "refresh" : Player.paused ? "play" : "pause"); play.classList.toggle("waiting", Player.waiting); play.setAttribute("aria-label", Player.paused ? "播放" : "暂停");
     const value = Player.duration ? Math.round(Player.currentTime / Player.duration * 100) : 0; $("#pFill").style.width = `${value}%`; progress.setAttribute("aria-valuenow", value);

@@ -95,6 +95,7 @@
       audio.state = { ...emptyState(), ...state };
       if (state.queueState) Player.syncNativeQueue(state.queueState);
       if (event === "disconnect" || state.favoritesState) Player.syncNativeFavorites(state.favoritesState, event);
+      if (event === "skippedfailed") toast("已跳过一首暂不可播的歌曲");
       if (event === "error") {
         audio.dispatchEvent(new CustomEvent("error", { detail: state.message }));
       } else if (["sync", "queue", "load", "clear", "disconnect", "heart"].includes(event)) {

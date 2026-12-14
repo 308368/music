@@ -27,12 +27,14 @@ function createPhonePlayerSurface(page, background, searchSong, dismiss) {
     page.classList.toggle("heart-awaiting", awaitingSongs);
     const canSeek = Boolean(song) && Player.audio.readyState > 0 && Number.isFinite(Player.duration) && Player.duration > 0;
     seekControls.forEach(control => { control.disabled = !canSeek; });
-    const attempt = Player.audio.state?.sourceAttempt || 0;
     const findingSongs = heartMode && (awaitingSongs || (Player.audio.ended && Player.audio.state?.heartLoading));
     const message = error || heartError || (findingSongs ? "正在寻找适合你的热歌…" :
-      Player.waiting && attempt > 1 ? `正在尝试第 ${attempt} 个音源…` : "");
+      playbackPhaseLabel());
     if (errorStatus.textContent !== message) errorStatus.textContent = message;
     errorStatus.hidden = !message;
+    for (const button of [$("#npNext"), $("#pNext")]) {
+      button.hidden = Boolean(error) && Player.audio.state?.canNext === false;
+    }
     retryButton.hidden = !heartError && (!song || !Player.paused || !error);
     searchButton.hidden = heartMode || retryButton.hidden || !searchSong || !songTitle(song);
     const active = !document.hidden && isOpen() && !deck.hidden && Boolean(song)

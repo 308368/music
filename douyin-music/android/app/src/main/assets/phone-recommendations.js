@@ -6,7 +6,7 @@ function phoneRecommendationMode(view) {
 
 const loadPhoneRecommendations = (() => {
   const pages = new Map();
-  const playable = (song) => typeof song?.id === "string" && song.id.length > 0;
+  const hasCandidate = (song) => typeof song?.id === "string" && song.id.length > 0;
   const titles = { "daily-mix": "每日推荐", radio: "猜你喜欢" };
 
   function build(view, mode) {
@@ -31,13 +31,13 @@ const loadPhoneRecommendations = (() => {
     });
     $(".qq-refresh", section).addEventListener("click", () => load(view, true));
     $(".qq-play-all", section).addEventListener("click", () => {
-      const songs = page.songs.filter(playable);
+      const songs = page.songs.filter(hasCandidate);
       if (songs.length) Player.playQueue(songs);
     });
     $(".qq-results", section).addEventListener("click", (event) => {
       const button = event.target.closest("[data-qq-index]");
       const song = button && page.songs[Number(button.dataset.qqIndex)];
-      if (playable(song)) Player.playSong(song);
+      if (hasCandidate(song)) Player.playSong(song);
       if (event.target.closest(".retry")) load(view, true);
     });
     return page;
@@ -51,16 +51,16 @@ const loadPhoneRecommendations = (() => {
 
   function renderSongs(page) {
     const { section, songs } = page;
-    const playableCount = songs.filter(playable).length;
+    const candidateCount = songs.filter(hasCandidate).length;
     $(".qq-toolbar", section).hidden = !songs.length;
-    $(".qq-count", section).textContent = playableCount === songs.length
-      ? `${songs.length} 首` : `${songs.length} 首 · ${playableCount} 首可播`;
-    $(".qq-play-all", section).disabled = !playableCount;
+    $(".qq-count", section).textContent = candidateCount === songs.length
+      ? `${songs.length} 首` : `${songs.length} 首 · ${candidateCount} 首可尝试播放`;
+    $(".qq-play-all", section).disabled = !candidateCount;
     $(".qq-results", section).innerHTML = songs.length
       ? `<ol class="list home-tracks">${songs.map((song, index) => {
         const title = song.title || "未知歌曲";
         const subtitle = song.channel || "未知歌手";
-        const active = playable(song);
+        const active = hasCandidate(song);
         const artwork = song.thumbnail
           ? `<img class="cover" loading="lazy" src="${esc(song.thumbnail)}" alt="" width="40" height="40">`
           : icon("music");
